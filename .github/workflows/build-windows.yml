@@ -89,6 +89,7 @@ jobs:
             cargo test --lib -- --test-threads=1 `
               modules::auto_switch::tests `
               modules::auto_refresh::tests `
+              modules::device::tests `
               modules::scheduler::tests `
               modules::quota::tests `
               modules::config::tests `

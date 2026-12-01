@@ -552,36 +552,18 @@ mod tests {
     fn test_sync_classic_app_storage_onboarding() {
         let tmp = tempfile::tempdir().unwrap();
         let app_storage = tmp.path().join("app_storage.json");
-        std::fs::write(&app_storage, r#"{"existing_key": "val"}"#).unwrap();
+        let initial = r#"{
+  "existing_key": "val",
+  "layout": { "sidebar": true, "order": ["proj-a", "proj-b"] }
+}"#;
+        std::fs::write(&app_storage, initial).unwrap();
 
         let email = "test_onboarding@example.com";
-        let is_gcp_tos = false;
-        let tos_str = if is_gcp_tos { "true" } else { "false" };
 
-        let mut data: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_str(&std::fs::read_to_string(&app_storage).unwrap()).unwrap();
-        data.insert(
-            "agy.onboarding.lastLoginUsername".to_string(),
-            serde_json::json!(email),
-        );
-        data.insert(
-            "agy.onboarding.lastLoginIsGcpTos".to_string(),
-            serde_json::json!(tos_str),
-        );
-        data.insert(
-            "jetski.onboarding.lastLoginUsername".to_string(),
-            serde_json::json!(email),
-        );
-        data.insert(
-            "jetski.onboarding.lastLoginIsGcpTos".to_string(),
-            serde_json::json!(tos_str),
-        );
-        data.insert(
-            "ide-install-wizard-shown".to_string(),
-            serde_json::json!("true"),
-        );
-
-        std::fs::write(&app_storage, serde_json::to_string_pretty(&data).unwrap()).unwrap();
+        // 1. 首次同步应写入全部 5 个 onboarding 键，返回 Ok(true)，并完整保留既有字段
+        let wrote = sync_app_storage_onboarding_file(&app_storage, email, false)
+            .expect("first sync should succeed");
+        assert!(wrote, "first sync must report a write");
 
         let read_back: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&std::fs::read_to_string(&app_storage).unwrap()).unwrap();
@@ -598,9 +580,130 @@ mod tests {
             Some("false")
         );
         assert_eq!(
+            read_back
+                .get("jetski.onboarding.lastLoginUsername")
+                .and_then(|v| v.as_str()),
+            Some(email)
+        );
+        assert_eq!(
+            read_back
+                .get("jetski.onboarding.lastLoginIsGcpTos")
+                .and_then(|v| v.as_str()),
+            Some("false")
+        );
+        assert_eq!(
+            read_back
+                .get("ide-install-wizard-shown")
+                .and_then(|v| v.as_str()),
+            Some("true")
+        );
+        assert_eq!(
             read_back.get("existing_key").and_then(|v| v.as_str()),
             Some("val")
         );
+        assert_eq!(
+            read_back
+                .get("layout")
+                .and_then(|v| v.get("sidebar"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        // 2. 幂等性：相同 (email, is_gcp_tos) 再次调用应返回 Ok(false) 且不改写内容
+        let content_before_noop = std::fs::read_to_string(&app_storage).unwrap();
+        let wrote_again = sync_app_storage_onboarding_file(&app_storage, email, false)
+            .expect("idempotent sync should succeed");
+        assert!(
+            !wrote_again,
+            "second identical sync must skip disk write and return Ok(false)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&app_storage).unwrap(),
+            content_before_noop
+        );
+
+        // 字段值变更（如 is_gcp_tos 变为 true）应触发重新写入
+        let wrote_updated = sync_app_storage_onboarding_file(&app_storage, email, true)
+            .expect("changed sync should succeed");
+        assert!(wrote_updated);
+        let updated: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&app_storage).unwrap()).unwrap();
+        assert_eq!(
+            updated
+                .get("agy.onboarding.lastLoginIsGcpTos")
+                .and_then(|v| v.as_str()),
+            Some("true")
+        );
+        assert_eq!(
+            updated
+                .get("jetski.onboarding.lastLoginIsGcpTos")
+                .and_then(|v| v.as_str()),
+            Some("true")
+        );
+
+        // 确认没有残留 .tmp 临时文件
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no .tmp leftovers expected, found: {:?}",
+            leftovers
+        );
+    }
+
+    #[test]
+    fn test_sync_app_storage_onboarding_file_never_wipes_corrupt_or_non_object_json() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        for (name, raw_content) in [
+            ("truncated.json", r#"{"existing": "keep"#),
+            ("empty.json", ""),
+            ("array.json", r#"["not", "an", "object"]"#),
+            ("null.json", "null"),
+        ] {
+            let file_path = tmp.path().join(name);
+            std::fs::write(&file_path, raw_content).unwrap();
+
+            let res = sync_app_storage_onboarding_file(&file_path, "u@example.com", false);
+            assert!(
+                res.is_err(),
+                "case '{}' must return Err instead of wiping file, got {:?}",
+                name,
+                res
+            );
+            assert_eq!(
+                std::fs::read_to_string(&file_path).unwrap(),
+                raw_content,
+                "case '{}' original file content must remain completely untouched",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn test_deduplicate_candidate_paths_handles_case_and_separator_duplicates() {
+        let input = vec![
+            PathBuf::from(r"C:\Users\Admin\AppData\Roaming\Antigravity\app_storage.json"),
+            PathBuf::from("C:/Users/Admin/AppData/Roaming/antigravity/app_storage.json"),
+            PathBuf::from(r"C:\Users\Admin\AppData\Roaming\Antigravity\app_storage.json"),
+            PathBuf::from(r"C:\Portable\data\user-data\app_storage.json"),
+        ];
+
+        // Windows 大小写不敏感去重：保留首次出现顺序，合并 Antigravity / antigravity 重复路径
+        let dedup_win = deduplicate_candidate_paths(input.clone(), true);
+        assert_eq!(dedup_win.len(), 2, "dedup_win={:?}", dedup_win);
+        assert_eq!(dedup_win[0], input[0]);
+        assert_eq!(dedup_win[1], input[3]);
+
+        // 大小写敏感模式下，不同大小写路径保持独立，但完全相同的路径仍去重
+        let dedup_unix = deduplicate_candidate_paths(input.clone(), false);
+        assert_eq!(dedup_unix.len(), 3, "dedup_unix={:?}", dedup_unix);
+        assert_eq!(dedup_unix[0], input[0]);
+        assert_eq!(dedup_unix[1], input[1]);
+        assert_eq!(dedup_unix[2], input[3]);
     }
 
     #[test]
@@ -676,6 +779,204 @@ mod tests {
     }
 }
 
+fn normalize_candidate_path_key(path: &Path, case_insensitive: bool) -> String {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut normalized = canonical.to_string_lossy().replace('\\', "/");
+    if let Some(stripped) = normalized.strip_prefix("//?/") {
+        normalized = stripped.to_string();
+    }
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    if case_insensitive {
+        normalized.to_lowercase()
+    } else {
+        normalized
+    }
+}
+
+fn deduplicate_candidate_paths(paths: Vec<PathBuf>, case_insensitive: bool) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut deduped = Vec::with_capacity(paths.len());
+    for path in paths {
+        let key = normalize_candidate_path_key(&path, case_insensitive);
+        if seen.insert(key) {
+            deduped.push(path);
+        }
+    }
+    deduped
+}
+
+fn is_retryable_rename_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    if matches!(err.raw_os_error(), Some(5 | 32 | 33)) {
+        return true;
+    }
+    false
+}
+
+/// 原子写入 JSON 内容到目标路径：先写同目录唯一临时文件并落盘，再通过带重试的 rename 替换。
+/// 若最终失败，务必清理临时文件并返回错误，绝不回退原地截断覆盖。
+fn write_app_storage_atomic(path: &Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("app_storage path has no parent directory: {:?}", path))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("app_storage.json");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_path = parent.join(format!(
+        "{}.{}.{}-{}.tmp",
+        file_name,
+        std::process::id(),
+        nanos,
+        seq
+    ));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut tmp_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        tmp_file.write_all(content.as_bytes())?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!(
+            "failed to write temporary file {:?}: {}",
+            temp_path, e
+        ));
+    }
+
+    const RENAME_RETRY_DELAYS_MS: [u64; 5] = [0, 50, 100, 150, 200];
+    let mut last_err: Option<std::io::Error> = None;
+
+    for (idx, delay_ms) in RENAME_RETRY_DELAYS_MS.iter().enumerate() {
+        if *delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(*delay_ms));
+        }
+        match fs::rename(&temp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let can_retry =
+                    idx + 1 < RENAME_RETRY_DELAYS_MS.len() && is_retryable_rename_error(&e);
+                last_err = Some(e);
+                if !can_retry {
+                    break;
+                }
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&temp_path);
+    Err(format!(
+        "failed to atomically replace {:?}: {}",
+        path,
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    ))
+}
+
+/// 安全同步单个 `app_storage.json` 文件中的 onboarding 键，返回 `Ok(true)` 表示已写入，`Ok(false)` 表示幂等跳过。
+///
+/// 防毁档契约：
+/// 1. 读取与 JSON 解析带短暂重试（最多 4 次，间隔 50/100/150ms），防 Electron 并发写入产生半截读；
+/// 2. 仅当解析结果为合法 JSON Object 时才更新字段，严禁 `unwrap_or_default()` 清空原配置；
+/// 3. 目标 5 个键均已匹配时直接返回 `Ok(false)`，避免热切号二次写冲突；
+/// 4. 仅通过同目录临时文件 + 重试 rename 原子替换，绝不原地截断覆写。
+pub fn sync_app_storage_onboarding_file(
+    path: &Path,
+    email: &str,
+    is_gcp_tos: bool,
+) -> Result<bool, String> {
+    use std::time::Duration;
+
+    const READ_RETRY_DELAYS_MS: [u64; 4] = [0, 50, 100, 150];
+    let mut parsed_obj: Option<serde_json::Map<String, Value>> = None;
+    let mut last_err: Option<String> = None;
+
+    for delay_ms in READ_RETRY_DELAYS_MS {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        match fs::read_to_string(path) {
+            Ok(content) => {
+                if content.trim().is_empty() {
+                    last_err = Some("app_storage.json is empty".to_string());
+                    continue;
+                }
+                match serde_json::from_str::<Value>(&content) {
+                    Ok(Value::Object(map)) => {
+                        parsed_obj = Some(map);
+                        break;
+                    }
+                    Ok(_) => {
+                        last_err = Some("app_storage.json root is not a JSON object".to_string());
+                    }
+                    Err(e) => {
+                        last_err = Some(format!("failed to parse JSON: {}", e));
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = Some(format!("failed to read file: {}", e));
+            }
+        }
+    }
+
+    let mut data = parsed_obj.ok_or_else(|| {
+        format!(
+            "refusing to overwrite {:?} after {} attempts: {}",
+            path,
+            READ_RETRY_DELAYS_MS.len(),
+            last_err.unwrap_or_else(|| "unknown error".to_string())
+        )
+    })?;
+
+    let tos_str = if is_gcp_tos { "true" } else { "false" };
+    let target_entries = [
+        ("agy.onboarding.lastLoginUsername", email),
+        ("agy.onboarding.lastLoginIsGcpTos", tos_str),
+        ("jetski.onboarding.lastLoginUsername", email),
+        ("jetski.onboarding.lastLoginIsGcpTos", tos_str),
+        ("ide-install-wizard-shown", "true"),
+    ];
+
+    let already_synced = target_entries
+        .iter()
+        .all(|(k, expected)| data.get(*k).and_then(|v| v.as_str()) == Some(*expected));
+    if already_synced {
+        return Ok(false);
+    }
+
+    for (k, v) in target_entries {
+        data.insert(k.to_string(), Value::String(v.to_string()));
+    }
+
+    let new_content = serde_json::to_string_pretty(&data)
+        .map_err(|e| format!("failed to serialize app_storage.json: {}", e))?;
+    write_app_storage_atomic(path, &new_content)?;
+    Ok(true)
+}
+
 /// 获取 Electron 经典版全局持久化配置 (app_storage.json) 的候选路径
 pub fn get_app_storage_candidate_paths(target_ide: Option<&str>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
@@ -728,7 +1029,7 @@ pub fn get_app_storage_candidate_paths(target_ide: Option<&str>) -> Vec<PathBuf>
         }
     }
 
-    paths
+    deduplicate_candidate_paths(paths, cfg!(target_os = "windows"))
 }
 
 /// 同步 Electron 经典版专属全局持久化配置 (app_storage.json) 中的用户协议与条款状态，
@@ -739,46 +1040,31 @@ pub fn sync_classic_app_storage_onboarding(
     is_gcp_tos: bool,
 ) {
     let candidate_paths = get_app_storage_candidate_paths(target_ide);
-    let tos_str = if is_gcp_tos { "true" } else { "false" };
 
     for path in candidate_paths {
         if !path.exists() {
             continue;
         }
 
-        let mut data: serde_json::Map<String, serde_json::Value> =
-            match std::fs::read_to_string(&path) {
-                Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
-                Err(_) => continue,
-            };
-
-        data.insert(
-            "agy.onboarding.lastLoginUsername".to_string(),
-            serde_json::json!(email),
-        );
-        data.insert(
-            "agy.onboarding.lastLoginIsGcpTos".to_string(),
-            serde_json::json!(tos_str),
-        );
-        data.insert(
-            "jetski.onboarding.lastLoginUsername".to_string(),
-            serde_json::json!(email),
-        );
-        data.insert(
-            "jetski.onboarding.lastLoginIsGcpTos".to_string(),
-            serde_json::json!(tos_str),
-        );
-        data.insert(
-            "ide-install-wizard-shown".to_string(),
-            serde_json::json!("true"),
-        );
-
-        if let Ok(new_content) = serde_json::to_string_pretty(&data) {
-            let _ = std::fs::write(&path, new_content);
-            crate::modules::logger::log_info(&format!(
-                "[Desktop] Synchronized onboarding state in {:?} for {}",
-                path, email
-            ));
+        match sync_app_storage_onboarding_file(&path, email, is_gcp_tos) {
+            Ok(true) => {
+                logger::log_info(&format!(
+                    "[Desktop] Synchronized onboarding state in {:?} for {}",
+                    path, email
+                ));
+            }
+            Ok(false) => {
+                logger::log_info(&format!(
+                    "[Desktop] Onboarding state already up to date in {:?} for {}, skipping write",
+                    path, email
+                ));
+            }
+            Err(e) => {
+                logger::log_warn(&format!(
+                    "[Desktop] Skipped onboarding sync for {:?} to avoid corrupting user state: {}",
+                    path, e
+                ));
+            }
         }
     }
 }
