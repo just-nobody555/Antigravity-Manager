@@ -20,6 +20,63 @@ static AUTO_REFRESH_STARTED: AtomicBool = AtomicBool::new(false);
 static LAST_REFRESH_TIMESTAMP: AtomicI64 = AtomicI64::new(0);
 /// 标识当前是否有全量刷新任务正在执行中，防止慢速网络下多轮任务重叠并发
 static IS_REFRESHING: AtomicBool = AtomicBool::new(false);
+/// 上次经典款活跃账号快速探测时间戳（秒）
+static LAST_ACTIVE_CLASSIC_POLL_TIMESTAMP: AtomicI64 = AtomicI64::new(0);
+/// 标识当前是否有活跃账号单号快速探测正在执行中
+static IS_ACTIVE_CLASSIC_POLLING: AtomicBool = AtomicBool::new(false);
+
+/// 经典款活跃账号快速守卫：常规轮询间隔（秒）
+const ACTIVE_CLASSIC_POLL_NORMAL_SECS: i64 = 60;
+/// 经典款活跃账号快速守卫：低水位加速轮询间隔（秒）
+const ACTIVE_CLASSIC_POLL_LOW_QUOTA_SECS: i64 = 30;
+
+/// 根据当前活跃经典款账号的最低有效配额计算自适应轮询步长（秒）
+pub fn compute_active_classic_poll_interval_secs(
+    effective_pct: Option<i32>,
+    threshold: i32,
+) -> i64 {
+    let low_watermark = threshold.saturating_add(20).max(25);
+    match effective_pct {
+        Some(pct) if pct <= low_watermark => ACTIVE_CLASSIC_POLL_LOW_QUOTA_SECS,
+        _ => ACTIVE_CLASSIC_POLL_NORMAL_SECS,
+    }
+}
+
+/// 判断是否应触发经典款当前活跃账号的轻量快速配额检查（纯函数，便于单测验证）
+pub fn should_trigger_active_classic_poll(
+    classic_auto_switch_enabled: bool,
+    silent_mode: bool,
+    full_refreshing: bool,
+    active_polling: bool,
+    now_ts: i64,
+    last_poll_ts: i64,
+    interval_secs: i64,
+) -> bool {
+    if !classic_auto_switch_enabled || silent_mode || full_refreshing || active_polling {
+        return false;
+    }
+    let effective_interval = interval_secs.max(15);
+    now_ts.saturating_sub(last_poll_ts) >= effective_interval
+}
+
+struct ActiveClassicPollGuard;
+
+impl Drop for ActiveClassicPollGuard {
+    fn drop(&mut self) {
+        IS_ACTIVE_CLASSIC_POLLING.store(false, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire_active_classic_poll_lock() -> Option<ActiveClassicPollGuard> {
+    if IS_ACTIVE_CLASSIC_POLLING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        Some(ActiveClassicPollGuard)
+    } else {
+        None
+    }
+}
 
 /// 记录全量配额刷新的最新时间戳（无论由启动刷新、手动触发还是后台定时触发）
 pub fn record_refresh_timestamp(ts: i64) {
@@ -190,6 +247,131 @@ pub fn start_auto_refresh(
                             }
                         }
                     });
+                }
+            }
+
+            // 经典款活跃账号快速配额守卫：
+            // 仅刷新当前正在运行中的 1 个经典款活跃账号（常规 60s，低水位 <= 25% 自动加密至 30s），
+            // 彻底消除 5h / 周额度见底后还要干等 10~15 分钟全量刷新的滞后问题。
+            let classic_switch_enabled =
+                app_config.classic_auto_switch.enabled || app_config.auto_switch_classic_depleted;
+            let silent_effective = config::is_silent_mode_effective(&app_config);
+            let last_active_poll = LAST_ACTIVE_CLASSIC_POLL_TIMESTAMP.load(Ordering::SeqCst);
+            if last_active_poll > now {
+                LAST_ACTIVE_CLASSIC_POLL_TIMESTAMP.store(now, Ordering::SeqCst);
+            }
+
+            if classic_switch_enabled
+                && !silent_effective
+                && !is_refreshing()
+                && !IS_ACTIVE_CLASSIC_POLLING.load(Ordering::SeqCst)
+            {
+                let active_interval_secs = if let Ok(status) =
+                    crate::modules::account::detect_active_clients_status()
+                {
+                    if let Some(ref active_id) = status.classic_account_id {
+                        let threshold = if app_config.classic_auto_switch.enabled {
+                            app_config.classic_auto_switch.threshold_percentage as i32
+                        } else {
+                            0
+                        };
+                        let monitored: &[String] = if app_config.classic_auto_switch.enabled {
+                            &app_config.classic_auto_switch.monitored_models
+                        } else {
+                            &[]
+                        };
+                        let eff = crate::modules::account::load_account(active_id)
+                            .ok()
+                            .and_then(|acc| {
+                                crate::modules::auto_switch::get_active_min_effective_percentage(
+                                    &acc, monitored,
+                                )
+                            });
+                        compute_active_classic_poll_interval_secs(eff, threshold)
+                    } else {
+                        ACTIVE_CLASSIC_POLL_NORMAL_SECS
+                    }
+                } else {
+                    ACTIVE_CLASSIC_POLL_NORMAL_SECS
+                };
+
+                if should_trigger_active_classic_poll(
+                    classic_switch_enabled,
+                    silent_effective,
+                    is_refreshing(),
+                    IS_ACTIVE_CLASSIC_POLLING.load(Ordering::SeqCst),
+                    now,
+                    LAST_ACTIVE_CLASSIC_POLL_TIMESTAMP.load(Ordering::SeqCst),
+                    active_interval_secs,
+                ) {
+                    if let Some(active_guard) = try_acquire_active_classic_poll_lock() {
+                        LAST_ACTIVE_CLASSIC_POLL_TIMESTAMP.store(now, Ordering::SeqCst);
+                        let state_clone = proxy_state.clone();
+                        let handle_clone = app_handle.clone();
+
+                        tokio::spawn(async move {
+                            let _guard = active_guard;
+                            if !crate::modules::process::is_antigravity_running(None) {
+                                return;
+                            }
+                            let Ok(status) =
+                                crate::modules::account::detect_active_clients_status()
+                            else {
+                                return;
+                            };
+                            let Some(active_id) = status.classic_account_id else {
+                                return;
+                            };
+                            let Ok(mut active_acc) =
+                                crate::modules::account::load_account(&active_id)
+                            else {
+                                return;
+                            };
+
+                            match crate::modules::account::fetch_quota_with_retry(&mut active_acc)
+                                .await
+                            {
+                                Ok(fresh_quota) => {
+                                    if let Err(e) = crate::modules::account::update_account_quota(
+                                        &active_id,
+                                        fresh_quota,
+                                    ) {
+                                        logger::log_warn(&format!(
+                                            "[AutoRefresh-Watchdog] Failed to save active classic quota for {}: {}",
+                                            active_acc.email, e
+                                        ));
+                                        return;
+                                    }
+                                    for tm in state_clone.active_token_managers().await {
+                                        let _ = tm.reload_account(&active_id).await;
+                                    }
+                                    if let Some(handle) = handle_clone.as_ref() {
+                                        use tauri::Emitter;
+                                        let _ = handle.emit("accounts://refreshed", ());
+                                        crate::modules::tray::update_tray_menus(handle);
+                                    }
+                                    if let Err(e) =
+                                        crate::modules::auto_switch::check_and_auto_switch_classic(
+                                            &state_clone,
+                                            handle_clone.as_ref(),
+                                        )
+                                        .await
+                                    {
+                                        logger::log_error(&format!(
+                                            "[AutoSwitch] Active watchdog auto-switch failed: {}",
+                                            e
+                                        ));
+                                    }
+                                }
+                                Err(e) => {
+                                    logger::log_warn(&format!(
+                                        "[AutoRefresh-Watchdog] Active classic quota poll failed for {}: {}",
+                                        active_acc.email, e
+                                    ));
+                                }
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -457,6 +639,51 @@ mod tests {
             next_refresh_time,
             get_last_refresh_timestamp(),
             false
+        ));
+    }
+
+    #[test]
+    fn test_active_classic_watchdog_adaptive_interval_and_gating() {
+        // Low quota accelerates to 30s; healthy quota stays at 60s
+        assert_eq!(
+            compute_active_classic_poll_interval_secs(Some(10), 3),
+            ACTIVE_CLASSIC_POLL_LOW_QUOTA_SECS
+        );
+        assert_eq!(
+            compute_active_classic_poll_interval_secs(Some(25), 3),
+            ACTIVE_CLASSIC_POLL_LOW_QUOTA_SECS
+        );
+        assert_eq!(
+            compute_active_classic_poll_interval_secs(Some(26), 3),
+            ACTIVE_CLASSIC_POLL_NORMAL_SECS
+        );
+        assert_eq!(
+            compute_active_classic_poll_interval_secs(Some(35), 20),
+            ACTIVE_CLASSIC_POLL_LOW_QUOTA_SECS
+        );
+        assert_eq!(
+            compute_active_classic_poll_interval_secs(None, 3),
+            ACTIVE_CLASSIC_POLL_NORMAL_SECS
+        );
+
+        let now = 20_000;
+        assert!(!should_trigger_active_classic_poll(
+            false, false, false, false, now, now - 120, 60
+        ));
+        assert!(!should_trigger_active_classic_poll(
+            true, true, false, false, now, now - 120, 60
+        ));
+        assert!(!should_trigger_active_classic_poll(
+            true, false, true, false, now, now - 120, 60
+        ));
+        assert!(!should_trigger_active_classic_poll(
+            true, false, false, true, now, now - 120, 60
+        ));
+        assert!(!should_trigger_active_classic_poll(
+            true, false, false, false, now, now - 29, 30
+        ));
+        assert!(should_trigger_active_classic_poll(
+            true, false, false, false, now, now - 30, 30
         ));
     }
 }

@@ -68,6 +68,42 @@ jobs:
       - name: Install frontend dependencies
         run: npm install --legacy-peer-deps
 
+      - name: Run frontend TypeScript check and unit tests
+        shell: pwsh
+        run: |
+          npx tsc --noEmit
+          npx -y tsx src/utils/__tests__/modelSelectionSanitize.test.ts
+          npx -y tsx src/utils/__tests__/bestAccountAndQuotaDisplay.test.ts
+          npx -y tsx src/utils/__tests__/claudeQuotaSanitize.test.ts
+          npx -y tsx src/utils/__tests__/accountStatus.test.ts
+          npx -y tsx src/utils/__tests__/argonCapability.test.ts
+          npx -y tsx src/components/accounts/__tests__/accountSort.test.ts
+
+      - name: Run Rust regression unit tests
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist
+          if (-not (Test-Path "dist/index.html")) { Set-Content -Path "dist/index.html" -Value "<html/>" }
+          Push-Location src-tauri
+          try {
+            cargo test --lib -- --test-threads=1 `
+              modules::auto_switch::tests `
+              modules::auto_refresh::tests `
+              modules::scheduler::tests `
+              modules::quota::tests `
+              modules::config::tests `
+              proxy::common::model_gate::tests `
+              proxy::common::model_mapping::tests `
+              proxy::tests::quota_protection `
+              proxy::token_manager::tests::test_select_depleted_reset `
+              proxy::token_manager::tests::test_extract_quota_group_min_pct `
+              proxy::token_manager::tests::test_is_model_quota_depleted_expired `
+              proxy::token_manager::tests::weekly_quota_ `
+              proxy::token_manager::tests::test_edf_sorting_
+          } finally {
+            Pop-Location
+          }
+
       - name: Disable updater artifacts without signing key
         shell: pwsh
         env:
@@ -126,18 +162,24 @@ jobs:
           tag: ${{ steps.version_info.outputs.tag_name }}
           name: "Antigravity Tools ${{ steps.version_info.outputs.tag_name }}"
           body: |
-            ## Automated Build (${{ steps.version_info.outputs.tag_name }})
+            ## Custom Patched Build (${{ steps.version_info.outputs.tag_name }})
             
-            This release contains all consolidated upstream and custom improvements:
-            - **Cross-Model Lockout Isolation** (PR #3640 / Fixes #3627)
-            - **Imagen 3 Micro-gap Grace Retry & Queue Cooldown Rescue** (PR #3641 / Fixes #3329, #3409)
-            - **In-Session Quota Auto-Failover & Sticky Zero-Quota Handover** (PR #3642 / Fixes #3639, Ref #3509)
-            - **Google Veo 3.1 Video Generation Pipeline** (PR #3643 / Resolves #253)
-            - **Claude Cowork Deep Compact State Machine Hardening** (PR #3644 / Ref #3576)
-            - **Earliest Deadline First (EDF) Weekly Quota Reset Scheduling** (PR #3645 / Fixes #549, Ref #900)
+            Based on upstream `v5.0.5-beta.8` with 12 verified fixes across Classic Auto-Switch, 7-Day Warmup, Proxy Failover, and Frontend UI:
+            1. **Active Classic Account Fast Watchdog**: Polls the currently running Classic account every 60s (30s at low quota <= 25%) and auto-switches within 30–60s instead of waiting 10–15 min for full pool refresh.
+            2. **Dual-Window Bottleneck Auto-Switch**: Enforces true `min(5h, weekly)` bottleneck with Google's `<= 1.5%` cutoff, expired-5h recovery, and retired monitored-model category fallback.
+            3. **Weekly-Aware & EDF Candidate Scoring**: Prevents switching into dying-weekly or low-5h accounts; prefers healthy imminent weekly (EDF) and higher weekly reserve without idle-hour inversion.
+            4. **Pre-Switch Live Verification & Error Logging**: Verifies stale candidates before switching, falls back to next ranked candidate on failure, triggers after single-account refresh, and logs errors instead of swallowing them.
+            5. **Gemini 4 Rolling 7-Day Auto-Warmup Fix**: Detects unactivated rolling `now + 7d` timers (e.g. cold-start and mid-week global resets) with 1h cold-start cooldown.
+            6. **Post-2026-12 Background Model Selection**: Updates `pick_background_model` to fall back to `gemini-4-hydrogen-low` → `gemini-3.5-flash-lite` → `gemini-4-neon-low`.
+            7. **Manual Warmup Cost Ranking & Active-Timer Guard**: Ranks cheapest `-low`/`hydrogen`/`flash-lite`/`sonnet-*-low` models first (avoiding expensive Carbon/Opus) and skips already-activated weekly timers.
+            8. **Scheduler Cache Pruning**: Avoids redundant 5-minute full-pool live API fetches when cached quotas are fresh and mid-cycle.
+            9. **Proxy Dual-Window 429 Lockout & EDF Hygiene**: Weekly depletion (`<= 1.5%`) always takes lockout precedence over 5h, and 5h-only depletion never overwrites `weekly_reset_time`.
+            10. **Quota Protection Dual-Window & Active Defaults**: Incorporates `quota_groups` 5h/weekly bottleneck into `check_quota_protection` and updates default model lists off retired IDs.
+            11. **Settings UI Ghost-Model Cleanup**: Automatically strips retired ghost model IDs in `SmartWarmup` and `QuotaProtection`.
+            12. **BestAccounts & Unactivated Weekly Badge**: Stops a single retired forbidden model from hiding healthy accounts, orders Ultra > Enterprise > Pro > Free with weekly reserve, and shows an explicit "未激活" badge on rolling unactivated 7-day buckets.
             
             ### Download Windows Installer:
-            Download `Antigravity-Manager-Setup.exe` below and run to install or update directly!
+            Download `Antigravity-Manager-Setup.exe` below and run to install or upgrade directly (preserves all existing accounts and config in `%USERPROFILE%\.antigravity_tools`).
           token: ${{ secrets.GITHUB_TOKEN }}
           artifacts: "dist-artifacts/*"
           artifactErrorsFailBuild: false

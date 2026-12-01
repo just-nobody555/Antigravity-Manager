@@ -838,18 +838,18 @@ pub async fn fetch_quota_with_cache(
 
                             let chosen_bucket = match (bucket_5h, bucket_weekly) {
                                 (Some(h), Some(w)) => {
-                                    if w.remaining_fraction <= 0.001 {
+                                    // 周配额进入 Google 实测 <= 1.5% 硬拒单区时优先锁定周桶重置时间，
+                                    // 防止 5h=0.5% < weekly=0.8% 时误写入 5h reset_time 引发循环重试。
+                                    if w.remaining_fraction <= 0.015 {
                                         Some(w)
                                     } else if h.remaining_fraction < w.remaining_fraction {
                                         Some(h)
                                     } else if w.remaining_fraction < h.remaining_fraction {
                                         Some(w)
+                                    } else if !w.reset_time.is_empty() {
+                                        Some(w)
                                     } else {
-                                        if !w.reset_time.is_empty() {
-                                            Some(w)
-                                        } else {
-                                            Some(h)
-                                        }
+                                        Some(h)
                                     }
                                 }
                                 (Some(h), None) => Some(h),
@@ -1481,26 +1481,85 @@ pub(crate) fn is_account_eligible_for_warmup(
 }
 
 fn warmup_candidate_rank(name_lower: &str) -> u8 {
-    if name_lower.contains("flash")
-        && !name_lower.contains("thinking")
-        && !name_lower.contains("image")
-    {
-        0
-    } else if !name_lower.contains("thinking")
-        && !name_lower.contains("image")
-        && !name_lower.contains("imagen")
-    {
-        1
-    } else if name_lower.contains("thinking") {
-        2
-    } else {
-        3
+    let is_image = name_lower.contains("image") || name_lower.contains("imagen");
+    if is_image {
+        return 11;
     }
+    if name_lower.contains("thinking") {
+        return 10;
+    }
+
+    let is_expensive = name_lower.contains("carbon") || name_lower.contains("opus");
+    let is_low = name_lower.ends_with("-low") || name_lower.contains("-low-");
+    let is_lite = name_lower.contains("lite");
+    let is_high_tier = name_lower.contains("xhigh") || name_lower.ends_with("-high");
+
+    if name_lower.contains("flash") && (is_low || is_lite) && !is_high_tier {
+        0
+    } else if name_lower.contains("flash") && !is_high_tier {
+        1
+    } else if name_lower.contains("hydrogen") && is_low {
+        2
+    } else if name_lower.contains("hydrogen") && !is_high_tier {
+        3
+    } else if (name_lower.contains("sonnet") || name_lower.contains("neon")) && is_low {
+        4
+    } else if name_lower.contains("sonnet") && !is_high_tier {
+        5
+    } else if !is_expensive && is_low {
+        6
+    } else if !is_expensive && !is_high_tier {
+        7
+    } else if !is_expensive || is_low {
+        8
+    } else {
+        9
+    }
+}
+
+/// 判断该分组的 7 天周计时器是否已经激活并在正常倒计时中（非空、未到期、且非滚动 7 天未激活态）。
+/// 用于防止手动一键预热对已经激活、仅因 99.98% 四舍五入为 100% 的账号重复消耗配额。
+fn is_group_weekly_timer_already_active(
+    group: &crate::models::quota::QuotaGroup,
+    now_ts: i64,
+) -> bool {
+    const ROLLING_WINDOW_FLOOR_SECS: i64 = 7 * 86_400 - 180;
+    let mut saw_weekly = false;
+    let mut all_weekly_frozen = true;
+
+    for bucket in &group.buckets {
+        let win_lower = bucket.window.to_lowercase();
+        let bid_lower = bucket.bucket_id.to_lowercase();
+        let is_weekly = win_lower.contains("week")
+            || bid_lower.contains("week")
+            || win_lower.contains("7d")
+            || bid_lower.contains("7d");
+        if !is_weekly {
+            continue;
+        }
+        saw_weekly = true;
+        let reset_ts = chrono::DateTime::parse_from_rfc3339(bucket.reset_time.trim())
+            .ok()
+            .map(|dt| dt.timestamp());
+        let is_frozen = match reset_ts {
+            Some(ts) => {
+                let remaining = ts.saturating_sub(now_ts);
+                remaining > 60 && remaining < ROLLING_WINDOW_FLOOR_SECS
+            }
+            None => false,
+        };
+        if !is_frozen {
+            all_weekly_frozen = false;
+        }
+    }
+
+    saw_weekly && all_weekly_frozen
 }
 
 pub(crate) fn select_models_for_manual_warmup(
     fresh_quota: &QuotaData,
 ) -> Vec<(String, String, i32)> {
+    let now_ts = chrono::Utc::now().timestamp();
     let is_ultra = fresh_quota
         .subscription_tier
         .as_deref()
@@ -1552,6 +1611,9 @@ pub(crate) fn select_models_for_manual_warmup(
             ) {
                 QuotaGroupMatch::SkipUnauthorized => continue,
                 QuotaGroupMatch::Matched(group) => {
+                    if is_group_weekly_timer_already_active(group, now_ts) {
+                        continue;
+                    }
                     if let Some(code) = group.dedicated_g4_codename(&known_codenames) {
                         format!("group:g4-{}", code)
                     } else if group.is_third_party() {
@@ -1576,7 +1638,7 @@ pub(crate) fn select_models_for_manual_warmup(
 
         let rank = warmup_candidate_rank(&lower);
         if let Some(existing) = selected.iter_mut().find(|entry| entry.0 == series_key) {
-            if existing.3 > rank {
+            if existing.3 > rank || (existing.3 == rank && m.name < existing.1) {
                 existing.1 = m.name.clone();
                 existing.2 = m.percentage;
                 existing.3 = rank;
@@ -2564,5 +2626,69 @@ mod tests {
         );
         assert_eq!(selected[0].1, "gemini-2.5-flash");
         assert_eq!(selected[1].1, "claude-sonnet-4-5");
+    }
+
+    #[test]
+    fn test_select_models_for_manual_warmup_prefers_cheapest_g4_and_skips_active_weekly() {
+        let now = chrono::Utc::now().timestamp();
+        let rolling_7d = chrono::DateTime::from_timestamp(now + 7 * 86_400, 0)
+            .unwrap()
+            .to_rfc3339();
+        let frozen_6d = chrono::DateTime::from_timestamp(now + 6 * 86_400, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        let mut quota = QuotaData::new();
+        quota.subscription_tier = Some("PRO".into());
+        quota.quota_groups = Some(vec![
+            crate::models::quota::QuotaGroup {
+                display_name: "Gemini Models".to_string(),
+                description: None,
+                buckets: vec![crate::models::quota::QuotaBucket {
+                    bucket_id: "gemini-weekly".to_string(),
+                    window: "weekly".to_string(),
+                    remaining_fraction: 1.0,
+                    reset_time: rolling_7d,
+                    observed_at: None,
+                    cycle_tokens: None,
+                    display_name: None,
+                    description: None,
+                }],
+            },
+            crate::models::quota::QuotaGroup {
+                display_name: "Claude and GPT models".to_string(),
+                description: None,
+                buckets: vec![crate::models::quota::QuotaBucket {
+                    bucket_id: "3p-weekly".to_string(),
+                    window: "weekly".to_string(),
+                    remaining_fraction: 0.9998,
+                    reset_time: frozen_6d, // Already activated & counting down
+                    observed_at: None,
+                    cycle_tokens: None,
+                    display_name: None,
+                    description: None,
+                }],
+            },
+        ]);
+        // Expensive carbon-high and opus listed first to verify ranking never depends on order
+        quota.models = vec![
+            make_test_model_quota("gemini-4-carbon-high", 100),
+            make_test_model_quota("gemini-4-neon-xhigh", 100),
+            make_test_model_quota("gemini-4-hydrogen-low", 100),
+            make_test_model_quota("claude-opus-5-5-high", 100),
+            make_test_model_quota("claude-sonnet-5-5-low", 100),
+        ];
+
+        let selected = select_models_for_manual_warmup(&quota);
+        // 3p group skipped because weekly timer is already active; Gemini picks hydrogen-low over carbon-high
+        assert_eq!(selected.len(), 1, "selected: {:?}", selected);
+        assert_eq!(selected[0].1, "gemini-4-hydrogen-low");
+
+        // When 3p weekly is also unactivated (empty reset_time), it picks sonnet-5-5-low over opus-5-5-high
+        quota.quota_groups.as_mut().unwrap()[1].buckets[0].reset_time = String::new();
+        let selected_both = select_models_for_manual_warmup(&quota);
+        assert_eq!(selected_both.len(), 2, "selected: {:?}", selected_both);
+        assert_eq!(selected_both[0].1, "gemini-4-hydrogen-low");
+        assert_eq!(selected_both[1].1, "claude-sonnet-5-5-low");
     }
 }

@@ -393,6 +393,16 @@ pub async fn fetch_account_quota(
         }
     }
 
+    // 单号手动刷新完成后，若经典款自动热切换已启用，立即检查是否需要切号（不吞错误）
+    if let Err(e) =
+        crate::modules::auto_switch::check_and_auto_switch_classic(&proxy_state, Some(&app)).await
+    {
+        modules::logger::log_error(&format!(
+            "[AutoSwitch] Classic auto-switch check after single-account refresh failed: {}",
+            e
+        ));
+    }
+
     Ok(quota)
 }
 
@@ -420,12 +430,18 @@ pub async fn refresh_all_quotas_internal(
         crate::modules::tray::update_tray_menus(handle);
     }
 
-    // 经典款配额耗尽自动热切换检查与执行
-    let _ = crate::modules::auto_switch::check_and_auto_switch_classic(
+    // 经典款配额耗尽自动热切换检查与执行（显式记录错误，不再静默吞掉）
+    if let Err(e) = crate::modules::auto_switch::check_and_auto_switch_classic(
         proxy_state,
         app_handle.as_ref(),
     )
-    .await;
+    .await
+    {
+        modules::logger::log_error(&format!(
+            "[AutoSwitch] Classic auto-switch check failed: {}",
+            e
+        ));
+    }
 
     Ok(stats)
 }

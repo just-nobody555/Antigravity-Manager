@@ -2,44 +2,24 @@ import { Shield, Check } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { QuotaProtectionConfig } from '../../types/config';
 import { MODEL_CONFIG } from '../../config/modelConfig';
+import {
+    resolveDefaultMonitoredModels,
+    sanitizeMonitoredModels,
+    toggleMonitoredModel,
+} from '../../utils/modelSelectionSanitize';
 
 interface QuotaProtectionProps {
     config: QuotaProtectionConfig;
     onChange: (config: QuotaProtectionConfig) => void;
 }
 
+const DEFAULT_PROTECTION_PREFERRED = [
+    'claude-sonnet-5-5-low',
+    'gemini-4-neon-low',
+];
+
 const QuotaProtection = ({ config, onChange }: QuotaProtectionProps) => {
     const { t } = useTranslation();
-
-    const handleEnabledChange = (enabled: boolean) => {
-        let newConfig = { ...config, enabled };
-        // 如果开启保护且勾选列表为空，则默认勾选 claude
-        if (enabled && (!config.monitored_models || config.monitored_models.length === 0)) {
-            newConfig.monitored_models = ['claude'];
-        }
-        onChange(newConfig);
-    };
-
-    const handlePercentageChange = (value: string) => {
-        const percentage = parseInt(value) || 10;
-        const clampedPercentage = Math.max(1, Math.min(99, percentage));
-        onChange({ ...config, threshold_percentage: clampedPercentage });
-    };
-
-    const toggleModel = (model: string) => {
-        const currentModels = config.monitored_models || [];
-        let newModels: string[];
-
-        if (currentModels.includes(model)) {
-            // 必须勾选其中一个，不能全取消
-            if (currentModels.length <= 1) return;
-            newModels = currentModels.filter(m => m !== model);
-        } else {
-            newModels = [...currentModels, model];
-        }
-
-        onChange({ ...config, monitored_models: newModels });
-    };
 
     const uniqueLabels = new Set<string>();
     const monitoredModelsOptions = Object.entries(MODEL_CONFIG)
@@ -54,6 +34,33 @@ const QuotaProtection = ({ config, onChange }: QuotaProtectionProps) => {
             id,
             label: config.shortLabel || config.label
         }));
+    const validOptionIds = monitoredModelsOptions.map(o => o.id);
+
+    const handleEnabledChange = (enabled: boolean) => {
+        const cleaned = sanitizeMonitoredModels(config.monitored_models, validOptionIds);
+        const newConfig = { ...config, enabled };
+        // 如果开启保护且清理退市幽灵模型后列表为空，则默认勾选真实可见的核心模型
+        if (enabled && cleaned.length === 0) {
+            newConfig.monitored_models = resolveDefaultMonitoredModels(
+                DEFAULT_PROTECTION_PREFERRED,
+                validOptionIds,
+            );
+        } else if (cleaned.length !== (config.monitored_models?.length ?? 0)) {
+            newConfig.monitored_models = cleaned;
+        }
+        onChange(newConfig);
+    };
+
+    const handlePercentageChange = (value: string) => {
+        const percentage = parseInt(value) || 10;
+        const clampedPercentage = Math.max(1, Math.min(99, percentage));
+        onChange({ ...config, threshold_percentage: clampedPercentage });
+    };
+
+    const toggleModel = (model: string) => {
+        const newModels = toggleMonitoredModel(config.monitored_models, model, validOptionIds);
+        onChange({ ...config, monitored_models: newModels });
+    };
 
     // 计算示例值
     const exampleTotal = 150;

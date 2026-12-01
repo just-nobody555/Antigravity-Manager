@@ -746,8 +746,9 @@ fn gemini_flash_version(model: &str, suffix: &str) -> Option<(u32, u32)> {
 
 /// 从给定模型集合中挑选「兜底简单任务模型」：
 /// 1. 优先取最新版本的 `gemini-<x.x>-flash-low`；
-/// 2. 无 low 档时退化为最新版本的无后缀衍生模型 `gemini-<x.x>-flash`；
-/// 3. 两者皆无（模型池尚未同步）→ None，由调用方跳过简单任务，绝不回退到硬编码模型。
+/// 2. 其次退化为最新版本的无后缀衍生模型 `gemini-<x.x>-flash`；
+/// 3. 兼容 2026-12 后的 Gemini 4 时代：依次回退 `gemini-<x>-hydrogen-low` → `gemini-<x.x>-flash-lite` → `gemini-<x>-neon-low`；
+/// 4. 全部皆无（或仅含 tiered/image/medium/carbon 等高价或非轻量变体）→ None，绝不回退到硬编码或高价模型。
 pub fn pick_background_model(models: &HashSet<String>) -> Option<String> {
     let newest = |suffix: &str| -> Option<String> {
         models
@@ -757,7 +758,11 @@ pub fn pick_background_model(models: &HashSet<String>) -> Option<String> {
             .map(|(_, model)| model)
     };
 
-    newest("-flash-low").or_else(|| newest("-flash"))
+    newest("-flash-low")
+        .or_else(|| newest("-flash"))
+        .or_else(|| newest("-hydrogen-low"))
+        .or_else(|| newest("-flash-lite"))
+        .or_else(|| newest("-neon-low"))
 }
 
 /// 从当前号池的实时模型并集里挑选兜底简单任务模型（不读取任何硬编码常量）。
@@ -933,6 +938,46 @@ mod tests {
             "gemini-3.8-flash-medium",
         ]);
         assert_eq!(pick_background_model(&models), None);
+    }
+
+    #[test]
+    fn falls_back_to_g4_hydrogen_lite_and_neon_low_after_flash_retirement() {
+        // Post-2026-12 pool: no bare flash / flash-low, has hydrogen-low, flash-lite, carbon-high, image
+        let g4_pool = set(&[
+            "gemini-4-carbon-high",
+            "gemini-4-neon-low",
+            "gemini-4-hydrogen-low",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-image",
+            "gemini-3.8-flash-tiered",
+        ]);
+        assert_eq!(
+            pick_background_model(&g4_pool).as_deref(),
+            Some("gemini-4-hydrogen-low")
+        );
+
+        // Without hydrogen-low -> picks flash-lite
+        let lite_pool = set(&[
+            "gemini-4-carbon-high",
+            "gemini-4-neon-low",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-image",
+        ]);
+        assert_eq!(
+            pick_background_model(&lite_pool).as_deref(),
+            Some("gemini-3.5-flash-lite")
+        );
+
+        // Without hydrogen-low or flash-lite -> picks neon-low (never carbon-high or image)
+        let neon_pool = set(&[
+            "gemini-4-carbon-high",
+            "gemini-4-neon-low",
+            "gemini-3.1-flash-image",
+        ]);
+        assert_eq!(
+            pick_background_model(&neon_pool).as_deref(),
+            Some("gemini-4-neon-low")
+        );
     }
 
     #[test]

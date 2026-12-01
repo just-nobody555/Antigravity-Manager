@@ -221,6 +221,31 @@ export interface GroupQuotaItem {
     cycleTokens?: number | null;
 }
 
+export const ROLLING_WEEKLY_UNACTIVATED_FLOOR_MS = (7 * 86_400 - 180) * 1000;
+
+/**
+ * 判断周配额桶是否处于“未激活冷启动态”：
+ * 满额 (>= 99.9%) 且 reset_time 为空或持续向后滚动在 `now + 7d`（容差 3 分钟内）。
+ */
+export function isRollingWeeklyUnactivated(
+    remainingFraction: number | undefined,
+    resetTime: string | undefined,
+    nowMs = Date.now(),
+): boolean {
+    if (remainingFraction === undefined || remainingFraction < 0.999) {
+        return false;
+    }
+    const trimmed = (resetTime || '').trim();
+    if (!trimmed) {
+        return true;
+    }
+    const resetMs = Date.parse(trimmed);
+    if (Number.isNaN(resetMs)) {
+        return false;
+    }
+    return resetMs - nowMs >= ROLLING_WEEKLY_UNACTIVATED_FLOOR_MS;
+}
+
 export interface GroupQuotaSummary {
     key: 'gemini' | 'claude' | 'argon';
     labelKey: string;
@@ -231,6 +256,7 @@ export interface GroupQuotaSummary {
     weekly?: GroupQuotaItem;
     isWeeklyConstrained: boolean;
     isWeeklyExhausted: boolean;
+    isWeeklyUnactivated?: boolean;
 }
 
 export function isSupportedDisplayModel(name: string): boolean {
@@ -507,6 +533,7 @@ export function getGroupQuotaSummaries(
                 weekly: undefined,
                 isWeeklyConstrained: false,
                 isWeeklyExhausted: false,
+                isWeeklyUnactivated: false,
             };
         }
 
@@ -522,8 +549,13 @@ export function getGroupQuotaSummaries(
                 weekly: { percentage: 100, resetTime: undefined },
                 isWeeklyConstrained: false,
                 isWeeklyExhausted: false,
+                isWeeklyUnactivated: false,
             };
         }
+
+        const isWeeklyUnactivated = !isEnterpriseTier
+            && weeklyBucket !== undefined
+            && isRollingWeeklyUnactivated(weeklyBucket.remaining_fraction, weeklyBucket.reset_time);
 
         return {
             key,
@@ -542,6 +574,7 @@ export function getGroupQuotaSummaries(
             } : undefined,
             isWeeklyConstrained,
             isWeeklyExhausted,
+            isWeeklyUnactivated,
         };
     };
 

@@ -87,22 +87,88 @@ fn parse_reset_time_ts(s: &str) -> Option<i64> {
     None
 }
 
+/// 7 天周配额滚动未激活窗口长度与容差（秒）：
+/// Google 对 Gemini 4 未激活/刚重置账号返回持续向后滚的 `now + 7d`（约 604800s），
+/// 当余量满额 (>= 99.9%) 且距重置时间 >= 7d - 3min 时判定为未激活冷启动态。
+const ROLLING_WEEKLY_WINDOW_SECS: i64 = 7 * 86_400;
+const ROLLING_WEEKLY_TOLERANCE_SECS: i64 = 180;
+/// 冷启动/滚动未激活态冷却（秒）：1 小时足以防重复唤醒，且不阻断周中全局重置后的再次冷启
+const COLD_START_WARMUP_COOLDOWN_SECS: i64 = 3_600;
+/// 正常固定周期时间戳冷却（秒）：6 天
+const CYCLE_WARMUP_COOLDOWN_SECS: i64 = 6 * 86_400;
+/// 本地配额缓存超过此时间（秒）时，预热调度器才主动联网复核，避免每 5 分钟全池空打 API
+const WARMUP_CACHE_MAX_AGE_SECS: i64 = 15 * 60;
+/// 距周重置时间进入此提前窗口（秒）时，主动联网复核以精准捕获重置时刻
+const WARMUP_RESET_LOOKAHEAD_SECS: i64 = 5 * 60;
+
 /// Determine the weekly warmup cycle identifier for a full (`remaining_fraction >= 0.999`) bucket.
 ///
 /// - Empty `reset_time`: returns `Some("initial")` to activate an uninitialized weekly timer.
 /// - Valid timestamp with `now_ts >= reset_ts - 60`: returns `Some(reset_ts.to_string())`.
-/// - Future or unparseable non-empty `reset_time`: returns `None` so an unparsed format never
-///   triggers a premature cold-start warmup before reset.
+/// - Rolling unactivated 7-day timestamp (`reset_ts - now_ts >= 7d - 180s`, e.g. Gemini 4 cold start
+///   or post-global-reset): returns `Some("rolling")`.
+/// - Active future countdown (`60s < reset_ts - now_ts < 7d - 180s`) or unparseable non-empty
+///   `reset_time`: returns `None`.
 fn weekly_warmup_cycle_id(reset_time: &str, now_ts: i64) -> Option<String> {
     if reset_time.trim().is_empty() {
         return Some("initial".to_string());
     }
     let reset_ts = parse_reset_time_ts(reset_time)?;
     if now_ts >= reset_ts - 60 {
-        Some(reset_ts.to_string())
-    } else {
-        None
+        return Some(reset_ts.to_string());
     }
+    if reset_ts.saturating_sub(now_ts) >= ROLLING_WEEKLY_WINDOW_SECS - ROLLING_WEEKLY_TOLERANCE_SECS
+    {
+        return Some("rolling".to_string());
+    }
+    None
+}
+
+fn warmup_cooldown_secs_for_cycle(cycle_id: &str) -> i64 {
+    match cycle_id {
+        "initial" | "rolling" => COLD_START_WARMUP_COOLDOWN_SECS,
+        _ => CYCLE_WARMUP_COOLDOWN_SECS,
+    }
+}
+
+/// 判断是否需要对该账号发起联网配额复核，避免每 5 分钟对全池无条件空打 Google API。
+fn should_live_fetch_for_warmup(quota: Option<&crate::models::QuotaData>, now_ts: i64) -> bool {
+    let Some(q) = quota else {
+        return true;
+    };
+    if q.is_forbidden {
+        return false;
+    }
+    if q.last_updated <= 0 || now_ts.saturating_sub(q.last_updated) >= WARMUP_CACHE_MAX_AGE_SECS {
+        return true;
+    }
+    if let Some(groups) = &q.quota_groups {
+        for group in groups {
+            for bucket in &group.buckets {
+                let win_lower = bucket.window.to_lowercase();
+                let bid_lower = bucket.bucket_id.to_lowercase();
+                let is_weekly = win_lower.contains("week")
+                    || bid_lower.contains("week")
+                    || win_lower.contains("7d")
+                    || bid_lower.contains("7d");
+                if !is_weekly {
+                    continue;
+                }
+                if bucket.remaining_fraction >= 0.999
+                    && weekly_warmup_cycle_id(&bucket.reset_time, now_ts).is_some()
+                {
+                    return true;
+                }
+                if let Some(reset_ts) = parse_reset_time_ts(&bucket.reset_time) {
+                    if reset_ts <= now_ts + WARMUP_RESET_LOOKAHEAD_SECS {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    true
 }
 
 /// Select a real upstream model from `pool_models` to ping for a given group, honoring
@@ -221,6 +287,11 @@ pub fn start_scheduler(
                     continue;
                 }
 
+                // 优先使用本地新鲜缓存剪枝：仅在缓存过期、临近周重置或已命中冷启/滚动未激活窗口时才联网复核
+                if !should_live_fetch_for_warmup(acc.quota.as_ref(), now_ts) {
+                    continue;
+                }
+
                 let Ok((token, pid)) = quota::get_valid_token_for_warmup(acc).await else {
                     continue;
                 };
@@ -231,6 +302,9 @@ pub fn start_scheduler(
                 else {
                     continue;
                 };
+
+                // 将联网复核到的最新配额同步落盘，避免重复无效探测
+                let _ = account::update_account_quota(&acc.id, fresh_quota.clone());
 
                 if fresh_quota.is_forbidden {
                     continue;
@@ -259,9 +333,9 @@ pub fn start_scheduler(
                                         "{}:{}:weekly:{}",
                                         acc.email, bucket.bucket_id, cycle_id
                                     );
+                                    let cooldown_secs = warmup_cooldown_secs_for_cycle(&cycle_id);
 
-                                    // 6-day cooldown for the same cycle
-                                    if !check_cooldown(&history_key, 6 * 86400) {
+                                    if !check_cooldown(&history_key, cooldown_secs) {
                                         let pool_models: Vec<String> = fresh_quota
                                             .models
                                             .iter()
@@ -301,20 +375,21 @@ pub fn start_scheduler(
                             {
                                 continue;
                             }
-                            if let Some(reset_ts) = parse_reset_time_ts(&model.reset_time) {
-                                if now_ts >= reset_ts - 60 {
-                                    let history_key =
-                                        format!("{}:{}:weekly:{}", acc.email, model.name, reset_ts);
-                                    if !check_cooldown(&history_key, 6 * 86400) {
-                                        tasks_to_run.push((
-                                            acc.id.clone(),
-                                            acc.email.clone(),
-                                            model.name.clone(),
-                                            token.clone(),
-                                            pid.clone(),
-                                            history_key,
-                                        ));
-                                    }
+                            if let Some(cycle_id) =
+                                weekly_warmup_cycle_id(&model.reset_time, now_ts)
+                            {
+                                let history_key =
+                                    format!("{}:{}:weekly:{}", acc.email, model.name, cycle_id);
+                                let cooldown_secs = warmup_cooldown_secs_for_cycle(&cycle_id);
+                                if !check_cooldown(&history_key, cooldown_secs) {
+                                    tasks_to_run.push((
+                                        acc.id.clone(),
+                                        acc.email.clone(),
+                                        model.name.clone(),
+                                        token.clone(),
+                                        pid.clone(),
+                                        history_key,
+                                    ));
                                 }
                             }
                         }
@@ -428,8 +503,9 @@ pub async fn trigger_warmup_for_account(account: &Account) {
                     if let Some(cycle_id) = weekly_warmup_cycle_id(&bucket.reset_time, now_ts) {
                         let history_key =
                             format!("{}:{}:weekly:{}", account.email, bucket.bucket_id, cycle_id);
+                        let cooldown_secs = warmup_cooldown_secs_for_cycle(&cycle_id);
 
-                        if !check_cooldown(&history_key, 6 * 86400) {
+                        if !check_cooldown(&history_key, cooldown_secs) {
                             let pool_models: Vec<String> =
                                 fresh_quota.models.iter().map(|m| m.name.clone()).collect();
                             let model_to_ping = pick_model_for_group(
@@ -598,5 +674,95 @@ mod tests {
         // Non-empty malformed strings must never trigger premature cold-start warmups
         assert_eq!(weekly_warmup_cycle_id("2026/99/99 invalid", reset_ts), None);
         assert_eq!(weekly_warmup_cycle_id("pending", reset_ts), None);
+    }
+
+    #[test]
+    fn weekly_warmup_cycle_id_detects_rolling_7d_unactivated_and_ignores_frozen_countdown() {
+        let now_ts = DateTime::parse_from_rfc3339("2026-12-01T14:00:00Z")
+            .unwrap()
+            .timestamp();
+
+        // Exactly now + 7d (Google Gemini 4 rolling unactivated timer) -> triggers "rolling"
+        let rolling_7d = DateTime::from_timestamp(now_ts + 7 * 86_400, 0)
+            .unwrap()
+            .to_rfc3339();
+        assert_eq!(
+            weekly_warmup_cycle_id(&rolling_7d, now_ts),
+            Some("rolling".to_string())
+        );
+
+        // Slightly under 7d within 3-minute tolerance (now + 7d - 120s) -> still triggers "rolling"
+        let rolling_near = DateTime::from_timestamp(now_ts + 7 * 86_400 - 120, 0)
+            .unwrap()
+            .to_rfc3339();
+        assert_eq!(
+            weekly_warmup_cycle_id(&rolling_near, now_ts),
+            Some("rolling".to_string())
+        );
+
+        // Activated timer counting down (e.g. 6d 23h 50m remaining, > 3min elapsed) -> gated (None)
+        let activated_countdown = DateTime::from_timestamp(now_ts + 7 * 86_400 - 600, 0)
+            .unwrap()
+            .to_rfc3339();
+        assert_eq!(weekly_warmup_cycle_id(&activated_countdown, now_ts), None);
+
+        // Cooldown separation: cold-start/rolling uses 1h, concrete cycle uses 6d
+        assert_eq!(warmup_cooldown_secs_for_cycle("rolling"), 3_600);
+        assert_eq!(warmup_cooldown_secs_for_cycle("initial"), 3_600);
+        assert_eq!(warmup_cooldown_secs_for_cycle("1796133600"), 6 * 86_400);
+    }
+
+    #[test]
+    fn should_live_fetch_for_warmup_prunes_fresh_mid_cycle_accounts() {
+        use crate::models::quota::{QuotaBucket, QuotaData, QuotaGroup};
+
+        let now_ts = 1_796_200_000_i64;
+        let mid_cycle_reset = DateTime::from_timestamp(now_ts + 4 * 86_400, 0)
+            .unwrap()
+            .to_rfc3339();
+        let rolling_reset = DateTime::from_timestamp(now_ts + 7 * 86_400, 0)
+            .unwrap()
+            .to_rfc3339();
+        let imminent_reset = DateTime::from_timestamp(now_ts + 120, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        // Missing quota -> live fetch
+        assert!(should_live_fetch_for_warmup(None, now_ts));
+
+        // Fresh mid-cycle account -> pruned (no wasted API calls)
+        let mut fresh_mid = QuotaData::new();
+        fresh_mid.last_updated = now_ts - 120;
+        fresh_mid.quota_groups = Some(vec![QuotaGroup {
+            display_name: "Gemini Models".to_string(),
+            description: None,
+            buckets: vec![QuotaBucket {
+                bucket_id: "gemini-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining_fraction: 0.85,
+                reset_time: mid_cycle_reset.clone(),
+                observed_at: None,
+                cycle_tokens: None,
+                display_name: None,
+                description: None,
+            }],
+        }]);
+        assert!(!should_live_fetch_for_warmup(Some(&fresh_mid), now_ts));
+
+        // Stale cache (>= 15 min) -> live fetch
+        let mut stale_mid = fresh_mid.clone();
+        stale_mid.last_updated = now_ts - 16 * 60;
+        assert!(should_live_fetch_for_warmup(Some(&stale_mid), now_ts));
+
+        // Fresh cache BUT rolling unactivated 100% -> live fetch immediately
+        let mut rolling = fresh_mid.clone();
+        rolling.quota_groups.as_mut().unwrap()[0].buckets[0].remaining_fraction = 1.0;
+        rolling.quota_groups.as_mut().unwrap()[0].buckets[0].reset_time = rolling_reset;
+        assert!(should_live_fetch_for_warmup(Some(&rolling), now_ts));
+
+        // Fresh cache BUT reset within 5 min -> live fetch
+        let mut imminent = fresh_mid.clone();
+        imminent.quota_groups.as_mut().unwrap()[0].buckets[0].reset_time = imminent_reset;
+        assert!(should_live_fetch_for_warmup(Some(&imminent), now_ts));
     }
 }

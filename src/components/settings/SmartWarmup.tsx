@@ -3,11 +3,22 @@ import { useTranslation } from 'react-i18next';
 import { Sparkles, Check } from 'lucide-react';
 import { ScheduledWarmupConfig } from '../../types/config';
 import { MODEL_CONFIG } from '../../config/modelConfig';
+import {
+    resolveDefaultMonitoredModels,
+    sanitizeMonitoredModels,
+    toggleMonitoredModel,
+} from '../../utils/modelSelectionSanitize';
 
 interface SmartWarmupProps {
     config: ScheduledWarmupConfig;
     onChange: (config: ScheduledWarmupConfig) => void;
 }
+
+const DEFAULT_WARMUP_PREFERRED = [
+    'gemini-4-hydrogen-low',
+    'gemini-4-neon-low',
+    'claude-sonnet-5-5-low',
+];
 
 const SmartWarmup: React.FC<SmartWarmupProps> = ({ config, onChange }) => {
     const { t } = useTranslation();
@@ -25,28 +36,25 @@ const SmartWarmup: React.FC<SmartWarmupProps> = ({ config, onChange }) => {
             id,
             label: config.shortLabel || config.label
         }));
+    const validOptionIds = warmupModelsOptions.map(o => o.id);
 
     const handleEnabledChange = (enabled: boolean) => {
-        let newConfig = { ...config, enabled };
-        // 如果开启预热且勾选列表为空，则默认勾选所有核心模型
-        if (enabled && (!config.monitored_models || config.monitored_models.length === 0)) {
-            newConfig.monitored_models = warmupModelsOptions.map(o => o.id);
+        const cleaned = sanitizeMonitoredModels(config.monitored_models, validOptionIds);
+        const newConfig = { ...config, enabled };
+        // 如果开启预热且清理退市幽灵模型后列表为空，则自动填充轻量活跃默认模型
+        if (enabled && cleaned.length === 0) {
+            newConfig.monitored_models = resolveDefaultMonitoredModels(
+                DEFAULT_WARMUP_PREFERRED,
+                validOptionIds,
+            );
+        } else if (cleaned.length !== (config.monitored_models?.length ?? 0)) {
+            newConfig.monitored_models = cleaned;
         }
         onChange(newConfig);
     };
 
     const toggleModel = (model: string) => {
-        const currentModels = config.monitored_models || [];
-        let newModels: string[];
-
-        if (currentModels.includes(model)) {
-            // 必须勾选其中一个，不能全取消
-            if (currentModels.length <= 1) return;
-            newModels = currentModels.filter(m => m !== model);
-        } else {
-            newModels = [...currentModels, model];
-        }
-
+        const newModels = toggleMonitoredModel(config.monitored_models, model, validOptionIds);
         onChange({ ...config, monitored_models: newModels });
     };
 

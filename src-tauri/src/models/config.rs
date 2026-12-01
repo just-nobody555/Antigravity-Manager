@@ -107,10 +107,9 @@ pub struct ScheduledWarmupConfig {
 
 fn default_warmup_models() -> Vec<String> {
     vec![
-        "gemini-3.8-flash".to_string(),
-        "claude".to_string(),
-        "gemini-3.1-pro-high".to_string(),
-        "gemini-3.1-flash-image".to_string(),
+        "gemini-4-hydrogen-low".to_string(),
+        "gemini-4-neon-low".to_string(),
+        "claude-sonnet-5-5-low".to_string(),
     ]
 }
 
@@ -145,9 +144,9 @@ pub struct QuotaProtectionConfig {
 
 fn default_monitored_models() -> Vec<String> {
     vec![
-        "claude".to_string(),
-        "gemini-3.1-pro-high".to_string(),
-        "gemini-3.8-flash".to_string(),
+        "claude-sonnet-5-5-low".to_string(),
+        "gemini-4-neon-low".to_string(),
+        "gemini-4-hydrogen-low".to_string(),
         "gemini-3.1-flash-image".to_string(),
     ]
 }
@@ -215,10 +214,10 @@ pub struct PinnedQuotaModelsConfig {
 
 fn default_pinned_models() -> Vec<String> {
     vec![
-        "gemini-3.1-pro-high".to_string(),
-        "gemini-3.8-flash".to_string(),
+        "gemini-4-neon-high".to_string(),
+        "gemini-4-hydrogen-low".to_string(),
         "gemini-3.1-flash-image".to_string(),
-        "claude-sonnet-4-6".to_string(),
+        "claude-sonnet-5-5-high".to_string(),
     ]
 }
 

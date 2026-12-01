@@ -194,7 +194,14 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
 
                         {/* Weekly Reset Time */}
                         <div className="min-w-[60px] flex justify-start shrink-0">
-                            {weekly.resetTime ? (
+                            {summary.isWeeklyUnactivated ? (
+                                <span
+                                    className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 text-[10px] font-semibold truncate"
+                                    title={t('accounts.weekly_unactivated_tooltip', '7 天周配额尚未激活（计时器未开始倒计时），预热或发起一次请求后自动启动')}
+                                >
+                                    {t('accounts.weekly_unactivated', '未激活')}
+                                </span>
+                            ) : weekly.resetTime ? (
                                 <span className={cn("flex items-center gap-0.5 font-medium transition-colors truncate", getTimeColorClass(weekly.resetTime))}>
                                     <Clock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
                                     {formatTimeRemaining(weekly.resetTime)}

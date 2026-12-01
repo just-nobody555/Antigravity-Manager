@@ -2840,17 +2840,26 @@ impl TokenManager {
 
         // [修复 #1344] 不再处理其他禁用原因,让调用方负责检查手动禁用
 
-        // 4. 获取模型列表
-        let models = match quota.get("models").and_then(|m| m.as_array()) {
-            Some(m) => m,
-            None => return false,
-        };
+        // 4. 获取模型列表（若 models 缺失但存在 quota_groups，也继续执行双窗口保护检查）
+        let models_slice: &[serde_json::Value] = quota
+            .get("models")
+            .and_then(|m| m.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let has_quota_groups = quota
+            .get("quota_groups")
+            .or_else(|| quota.get("quotaGroups"))
+            .and_then(|g| g.as_array())
+            .is_some_and(|g| !g.is_empty());
+        if models_slice.is_empty() && !has_quota_groups {
+            return false;
+        }
 
         // 5. [重构] 聚合判定逻辑：按 Standard ID 对账号所有型号进行分组
         // 解决如 Pro-Low (0%) 和 Pro-High (100%) 在同一账号内导致状态冲突的问题
         let mut group_max_percentage: HashMap<String, i32> = HashMap::new();
 
-        for model in models {
+        for model in models_slice {
             let name = model.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let percentage = model
                 .get("percentage")
@@ -2867,8 +2876,9 @@ impl TokenManager {
             }
         }
 
-        // 6. 遍历受监控的 Standard ID，根据组内“最好状态”执行锁定或恢复
+        // 6. 遍历受监控的 Standard ID，结合 models 与 quota_groups（5h + weekly 双窗口木桶）执行锁定或恢复
         let threshold = config.threshold_percentage as i32;
+        let now_ts = chrono::Utc::now().timestamp();
         let account_id = account_json
             .get("id")
             .and_then(|v| v.as_str())
@@ -2881,14 +2891,20 @@ impl TokenManager {
             let lookup_key = crate::proxy::common::model_mapping::normalize_to_standard_id(std_id)
                 .unwrap_or_else(|| std_id.clone());
 
-            // 获取该组的最高百分比，如果账号没该组型号则视为 100%
-            let max_pct = group_max_percentage
-                .get(&lookup_key)
-                .cloned()
-                .unwrap_or(100);
+            // 结合单模型组百分比与 quota_groups 双窗口木桶下界：
+            // 即使 5h 仍高但周配额低于保护阈值，或监控项为退市旧 Gemini ID，都能被准确保护。
+            let model_pct = group_max_percentage.get(&lookup_key).copied();
+            let group_pct =
+                Self::extract_quota_group_min_pct_for_std_id(&quota, &lookup_key, now_ts);
+            let max_pct = match (model_pct, group_pct) {
+                (Some(m), Some(g)) => m.min(g),
+                (Some(m), None) => m,
+                (None, Some(g)) => g,
+                (None, None) => 100,
+            };
 
             if max_pct < threshold {
-                // 只有组内所有模型都不行，才触发全组保护
+                // 只有组内所有模型都不行或所属双窗口配额组跌破阈值，才触发全组保护
                 if self
                     .trigger_quota_protection(
                         account_json,
@@ -2935,6 +2951,166 @@ impl TokenManager {
         // 我们不再因为配额原因返回 true（即不再跳过账号），
         // 而是加载并在 get_token 时进行过滤。
         false
+    }
+
+    /// 从 `quota.quota_groups` 中提取与标准模型 ID 对应的 5h / weekly 未过期双窗口木桶下界 (0-100)。
+    /// 图像模型使用独立配额，不套用通用文本配额组；专属 Gemini 4+ 组严格隔离，绝不串池。
+    pub(crate) fn extract_quota_group_min_pct_for_std_id(
+        quota: &serde_json::Value,
+        lookup_key: &str,
+        now_ts: i64,
+    ) -> Option<i32> {
+        let key_lower = lookup_key.trim().to_lowercase();
+        if key_lower.is_empty() || key_lower.contains("image") || key_lower.contains("imagen") {
+            return None;
+        }
+        let groups = quota
+            .get("quota_groups")
+            .or_else(|| quota.get("quotaGroups"))
+            .and_then(|g| g.as_array())?;
+        if groups.is_empty() {
+            return None;
+        }
+
+        let known_codenames: Vec<String> = quota
+            .get("models")
+            .and_then(|m| m.as_array())
+            .map(|arr| {
+                Self::collect_known_g4_codenames(
+                    arr.iter()
+                        .filter_map(|item| item.get("name").and_then(|v| v.as_str())),
+                )
+            })
+            .unwrap_or_default();
+
+        let target_codename =
+            crate::proxy::common::model_mapping::extract_gemini4_codename(&key_lower);
+        let is_3p_target = target_codename.is_none()
+            && (key_lower.contains("claude")
+                || key_lower.contains("gpt")
+                || key_lower.contains("3p"));
+        let is_gemini_target = !is_3p_target && key_lower.contains("gemini");
+        if !is_3p_target && !is_gemini_target && target_codename.is_none() {
+            return None;
+        }
+
+        let group_family = |group: &serde_json::Value| -> String {
+            let gname = group
+                .get("display_name")
+                .or_else(|| group.get("displayName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if let Some(buckets) = group.get("buckets").and_then(|b| b.as_array()) {
+                for b in buckets {
+                    let bid = b
+                        .get("bucket_id")
+                        .or_else(|| b.get("bucketId"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let bname = b
+                        .get("display_name")
+                        .or_else(|| b.get("displayName"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let combined = if !bname.is_empty() {
+                        format!("{} {}", gname, bname)
+                    } else {
+                        gname.clone()
+                    };
+                    let fam = Self::quota_family_key_with_codenames(
+                        &combined,
+                        &bid,
+                        &known_codenames,
+                    );
+                    if fam != "gemini" {
+                        return fam;
+                    }
+                }
+            }
+            Self::quota_family_key_with_codenames(&gname, "", &known_codenames)
+        };
+
+        let target_has_dedicated_group = target_codename
+            .as_deref()
+            .is_some_and(|code| groups.iter().any(|g| group_family(g) == code));
+
+        let mut min_pct: Option<i32> = None;
+
+        for group in groups {
+            let fam = group_family(group);
+            let matches = if is_3p_target {
+                fam == "3p"
+            } else if let Some(code) = target_codename.as_deref() {
+                if target_has_dedicated_group {
+                    fam == code
+                } else if code == "argon" {
+                    false
+                } else {
+                    fam == "gemini"
+                }
+            } else {
+                fam == "gemini"
+            };
+            if !matches {
+                continue;
+            }
+
+            let Some(buckets) = group.get("buckets").and_then(|b| b.as_array()) else {
+                continue;
+            };
+            for bucket in buckets {
+                let win = bucket.get("window").and_then(|v| v.as_str()).unwrap_or("");
+                let bid = bucket
+                    .get("bucket_id")
+                    .or_else(|| bucket.get("bucketId"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let combined_win = format!("{} {}", win, bid).to_lowercase();
+                let is_tracked = combined_win.contains("week")
+                    || combined_win.contains("7d")
+                    || combined_win.contains("5h")
+                    || combined_win.contains("hour");
+                if !is_tracked {
+                    continue;
+                }
+
+                let reset_str = bucket
+                    .get("reset_time")
+                    .or_else(|| bucket.get("resetTime"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !reset_str.is_empty() {
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(reset_str) {
+                        if dt.timestamp() <= now_ts {
+                            continue;
+                        }
+                    }
+                }
+
+                let Some(frac) = bucket
+                    .get("remaining_fraction")
+                    .or_else(|| bucket.get("remainingFraction"))
+                    .and_then(|v| v.as_f64())
+                else {
+                    continue;
+                };
+                let pct = if !frac.is_finite() || frac <= 0.015 {
+                    0
+                } else {
+                    (frac * 100.0).round().clamp(0.0, 100.0) as i32
+                };
+                min_pct = Some(match min_pct {
+                    Some(prev) => prev.min(pct),
+                    None => pct,
+                });
+            }
+        }
+
+        min_pct
     }
 
     /// 计算账号的最大剩余配额百分比（用于排序）
@@ -3702,7 +3878,7 @@ impl TokenManager {
             if !buckets.is_empty() {
                 let depleted_buckets: Vec<_> = buckets
                     .iter()
-                    .filter(|b| b.remaining_fraction.is_some_and(|f| f <= 0.001))
+                    .filter(|b| b.remaining_fraction.is_some_and(|f| f <= 0.015))
                     .collect();
 
                 if !depleted_buckets.is_empty() {
@@ -7073,8 +7249,6 @@ impl TokenManager {
                     .and_then(|m| crate::proxy::common::model_mapping::normalize_to_standard_id(m));
                 let model_to_lock = normalized_model.or(model);
 
-                let mut is_weekly_depleted = false;
-
                 // 【L1】优先采信上游在 429 报文中直接下发的权威重置时间戳。
                 // 实测四类桶（Argon 独立桶 / Ultra 共享大桶 / 普通 Gemini 大桶 / 3P 桶）
                 // 耗尽时结构一致且无桶标识，但均携带 quotaResetTimeStamp；采信它比
@@ -7094,161 +7268,53 @@ impl TokenManager {
                     );
                 }
 
-                let matched_reset: Option<&str> = if upstream_reset.is_some() {
-                    is_weekly_depleted = true;
-                    upstream_reset.as_deref()
-                } else if let Some(ref target) = model_to_lock {
-                    let norm_target =
-                        crate::proxy::common::model_mapping::normalize_to_standard_id(target)
-                            .unwrap_or_else(|| target.to_string());
-
-                    // 精准查找当前报错的模型所属分组，并检查**该分组内任意桶**是否低于 1.5%。
-                    // 四类桶（Argon 独立桶 / Ultra 共享大桶 / 普通 Gemini 大桶 / 3P 桶）都可能只耗尽
-                    // 5h 或 weekly 其中一个窗口，只盯 weekly 会漏判（如 5h=0.4% 反复 300s 重试）。
-                    let is_ultra = self
-                        .tokens
-                        .get(&account_id)
-                        .map(|t| {
-                            t.subscription_tier
-                                .as_deref()
-                                .map(|s| s.to_uppercase() == "ULTRA")
-                                .unwrap_or(false)
-                        })
-                        .unwrap_or(false);
-                    let known_codenames = Self::collect_known_g4_codenames(
-                        quota_data.models.iter().map(|m| m.name.as_str()),
-                    );
-                    let target_codename =
-                        crate::proxy::common::model_mapping::extract_gemini4_codename(target);
-                    let l3_group_family = |g: &crate::models::quota::QuotaGroup| -> String {
-                        let gname = g.display_name.to_lowercase();
-                        for b in &g.buckets {
-                            let bid = b.bucket_id.to_lowercase();
-                            let bname = b.display_name.as_deref().unwrap_or("").to_lowercase();
-                            let combined = if !bname.is_empty() {
-                                format!("{} {}", gname, bname)
-                            } else {
-                                gname.clone()
-                            };
-                            let fam = Self::quota_family_key_with_codenames(
-                                &combined,
-                                &bid,
-                                &known_codenames,
-                            );
-                            if fam != "gemini" {
-                                return fam;
-                            }
-                        }
-                        Self::quota_family_key_with_codenames(&gname, "", &known_codenames)
-                    };
-                    let l3_group_matches = |g: &crate::models::quota::QuotaGroup,
-                                            groups: &[crate::models::quota::QuotaGroup]|
-                     -> bool {
-                        let fam = l3_group_family(g);
-                        if target_codename.is_none()
-                            && (target.contains("claude") || target.contains("gpt"))
-                        {
-                            return fam == "3p";
-                        }
-                        if let Some(code) = target_codename.as_deref() {
-                            if groups.iter().any(|cand| l3_group_family(cand) == code) {
-                                return fam == code;
-                            }
-                            return if code == "argon" {
-                                is_ultra && fam == "gemini"
-                            } else {
-                                fam == "gemini"
-                            };
-                        }
-                        fam == "gemini"
-                    };
-
-                    is_weekly_depleted = quota_data.quota_groups.as_ref().map_or(false, |groups| {
-                        groups.iter().any(|g| {
-                            l3_group_matches(g, groups)
-                                && g.buckets.iter().any(|b| b.remaining_fraction <= 0.015)
-                        })
-                    });
-
-                    quota_data
-                        .models
-                        .iter()
-                        .find(|m| {
-                            let norm_m =
-                                crate::proxy::common::model_mapping::normalize_to_standard_id(
-                                    &m.name,
-                                )
-                                .unwrap_or_else(|| m.name.clone());
-                            norm_m == norm_target || m.name == *target
-                        })
-                        .and_then(|m| {
-                            // 仅当该模型配额确实耗尽 (percentage <= 1，即低于 1.5%) 或对应周配额已到期时才采用长周期 reset_time；
-                            // 若配额尚存，说明 429 属于瞬态限流，严禁锁入长周期刷新时间！
-                            if (m.percentage <= 1 || is_weekly_depleted) && !m.reset_time.is_empty()
-                            {
-                                Some(m.reset_time.as_str())
-                            } else {
-                                None
-                            }
-                        })
-                        .or_else(|| {
-                            // 回退：上游对已耗尽模型可能直接省略 quotaInfo.remainingFraction，
-                            // 导致上面的 models 匹配拿不到 reset_time。此时直接从命中的
-                            // 配额分组中提取“已耗尽桶”的官方 reset_time（覆盖 Argon/G4 专属桶及共享大池）。
-                            if !is_weekly_depleted {
-                                return None;
-                            }
-                            quota_data.quota_groups.as_ref().and_then(|groups| {
-                                groups
-                                    .iter()
-                                    .filter(|g| l3_group_matches(g, groups))
-                                    // 【锁定源优先级：硬配额优先于滚动窗口】
-                                    // weekly 是硬配额，归零后只有到 reset 才恢复；若此时取
-                                    // 更早的 5h reset（例如 30 分钟后）就会造成「反复调度」：
-                                    // 5h 一恢复就去试，weekly 仍为 0，于是再 429 一次，
-                                    // 每次失败都会污染模型级锁定与失败计数。
-                                    // 因此：weekly 耗尽 → 锁 weekly reset；
-                                    //       仅 5h 耗尽（weekly 健康）→ 才锁 5h reset，
-                                    //       避免把一个几十分钟就能恢复的账号锁上一整天。
-                                    .flat_map(|g| g.buckets.iter())
-                                    .filter(|b| b.remaining_fraction <= 0.015)
-                                    .filter(|b| !b.reset_time.is_empty())
-                                    .min_by_key(|b| {
-                                        let win =
-                                            format!("{} {}", b.window, b.bucket_id).to_lowercase();
-                                        let is_weekly = win.contains("week")
-                                            || win.contains("7d")
-                                            || win.contains("wtu");
-                                        // weekly 排在最前（硬配额），其余按 reset 时间排序
-                                        if is_weekly {
-                                            (0u8, String::new())
-                                        } else {
-                                            (1u8, b.reset_time.clone())
-                                        }
-                                    })
-                                    .map(|b| b.reset_time.as_str())
+                let (matched_reset_owned, is_weekly_depleted): (Option<String>, bool) =
+                    if let Some(ts_str) = upstream_reset {
+                        // 仅当上游返回的重置时刻远超 5h 滚动窗口（> 6h）时才归类为周配额耗尽，
+                        // 避免 5h 限流污染内存中的 t.weekly_reset_time（EDF 周临期排序依据）。
+                        let is_long_weekly = chrono::DateTime::parse_from_rfc3339(&ts_str)
+                            .ok()
+                            .map(|dt| {
+                                dt.timestamp()
+                                    .saturating_sub(chrono::Utc::now().timestamp())
+                                    > 6 * 3600
                             })
-                        })
-                } else {
-                    // 全账号级锁定：仅在所有模型配额均耗尽时才提取最早 reset_time
-                    let all_zero = !quota_data.models.is_empty()
-                        && quota_data.models.iter().all(|m| m.percentage <= 0);
-                    if all_zero {
-                        quota_data
-                            .models
-                            .iter()
-                            .filter_map(|m| {
-                                if !m.reset_time.is_empty() {
-                                    Some(m.reset_time.as_str())
-                                } else {
-                                    None
-                                }
+                            .unwrap_or(false);
+                        (Some(ts_str), is_long_weekly)
+                    } else if let Some(ref target) = model_to_lock {
+                        let is_ultra = self
+                            .tokens
+                            .get(&account_id)
+                            .map(|t| {
+                                t.subscription_tier
+                                    .as_deref()
+                                    .map(|s| s.to_uppercase() == "ULTRA")
+                                    .unwrap_or(false)
                             })
-                            .min()
+                            .unwrap_or(false);
+                        Self::select_depleted_reset_from_quota(&quota_data, target, is_ultra)
                     } else {
-                        None
-                    }
-                };
+                        // 全账号级锁定：仅在所有模型配额均耗尽时才提取最早 reset_time
+                        let all_zero = !quota_data.models.is_empty()
+                            && quota_data.models.iter().all(|m| m.percentage <= 0);
+                        let min_reset = if all_zero {
+                            quota_data
+                                .models
+                                .iter()
+                                .filter_map(|m| {
+                                    if !m.reset_time.is_empty() {
+                                        Some(m.reset_time.clone())
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .min()
+                        } else {
+                            None
+                        };
+                        (min_reset, false)
+                    };
+                let matched_reset: Option<&str> = matched_reset_owned.as_deref();
 
                 if let Some(reset_time_str) = matched_reset {
                     tracing::info!(
@@ -7294,6 +7360,119 @@ impl TokenManager {
                 false
             }
         }
+    }
+
+    /// 从实时拉取的 `QuotaData` 中选择 429 耗尽锁定用的 `(reset_time, is_weekly_depleted)`：
+    /// 1. 优先查 `quota_groups` 的已耗尽桶（`<= 1.5%`），且严格遵守 **weekly 硬配额优先于 5h 滚动窗口**，
+    ///    杜绝 `5h=0.5% < weekly=0.8%` 时被 `models` 里更早的 `5h` 重置时间覆盖导致反复 429；
+    /// 2. 严格区分周桶耗尽与仅 5h 桶耗尽，仅当周桶耗尽时返回 `is_weekly_depleted = true`，
+    ///    杜绝 5h 耗尽覆盖 `t.weekly_reset_time` 污染 EDF 周临期排序；
+    /// 3. 仅当 `quota_groups` 无命中耗尽桶时，才回退到 `quota_data.models`。
+    pub(crate) fn select_depleted_reset_from_quota(
+        quota_data: &crate::models::QuotaData,
+        target: &str,
+        is_ultra: bool,
+    ) -> (Option<String>, bool) {
+        let norm_target = crate::proxy::common::model_mapping::normalize_to_standard_id(target)
+            .unwrap_or_else(|| target.to_string());
+        let known_codenames =
+            Self::collect_known_g4_codenames(quota_data.models.iter().map(|m| m.name.as_str()));
+        let target_codename = crate::proxy::common::model_mapping::extract_gemini4_codename(target);
+
+        let l3_group_family = |g: &crate::models::quota::QuotaGroup| -> String {
+            let gname = g.display_name.to_lowercase();
+            for b in &g.buckets {
+                let bid = b.bucket_id.to_lowercase();
+                let bname = b.display_name.as_deref().unwrap_or("").to_lowercase();
+                let combined = if !bname.is_empty() {
+                    format!("{} {}", gname, bname)
+                } else {
+                    gname.clone()
+                };
+                let fam = Self::quota_family_key_with_codenames(&combined, &bid, &known_codenames);
+                if fam != "gemini" {
+                    return fam;
+                }
+            }
+            Self::quota_family_key_with_codenames(&gname, "", &known_codenames)
+        };
+
+        let l3_group_matches = |g: &crate::models::quota::QuotaGroup,
+                                groups: &[crate::models::quota::QuotaGroup]|
+         -> bool {
+            let fam = l3_group_family(g);
+            if target_codename.is_none() && (target.contains("claude") || target.contains("gpt")) {
+                return fam == "3p";
+            }
+            if let Some(code) = target_codename.as_deref() {
+                if groups.iter().any(|cand| l3_group_family(cand) == code) {
+                    return fam == code;
+                }
+                return if code == "argon" {
+                    is_ultra && fam == "gemini"
+                } else {
+                    fam == "gemini"
+                };
+            }
+            fam == "gemini"
+        };
+
+        let mut is_any_bucket_depleted = false;
+        let mut is_weekly_bucket_depleted = false;
+
+        if let Some(groups) = quota_data.quota_groups.as_ref() {
+            let mut best_group_bucket: Option<(u8, String, bool)> = None;
+            for g in groups.iter().filter(|g| l3_group_matches(g, groups)) {
+                for b in &g.buckets {
+                    if b.remaining_fraction > 0.015 {
+                        continue;
+                    }
+                    is_any_bucket_depleted = true;
+                    let win = format!("{} {}", b.window, b.bucket_id).to_lowercase();
+                    let is_weekly =
+                        win.contains("week") || win.contains("7d") || win.contains("wtu");
+                    if is_weekly {
+                        is_weekly_bucket_depleted = true;
+                    }
+                    if b.reset_time.is_empty() {
+                        continue;
+                    }
+                    let prio = if is_weekly { 0u8 } else { 1u8 };
+                    let replace = match &best_group_bucket {
+                        None => true,
+                        Some((best_prio, best_reset, _)) => {
+                            prio < *best_prio
+                                || (prio == *best_prio && b.reset_time < *best_reset)
+                        }
+                    };
+                    if replace {
+                        best_group_bucket = Some((prio, b.reset_time.clone(), is_weekly));
+                    }
+                }
+            }
+
+            if let Some((_, reset_time, chosen_is_weekly)) = best_group_bucket {
+                return (Some(reset_time), chosen_is_weekly);
+            }
+        }
+
+        let model_reset = quota_data
+            .models
+            .iter()
+            .find(|m| {
+                let norm_m = crate::proxy::common::model_mapping::normalize_to_standard_id(&m.name)
+                    .unwrap_or_else(|| m.name.clone());
+                norm_m == norm_target || m.name == *target
+            })
+            .and_then(|m| {
+                if (m.percentage <= 1 || is_any_bucket_depleted) && !m.reset_time.is_empty() {
+                    Some(m.reset_time.clone())
+                } else {
+                    None
+                }
+            });
+
+        (model_reset, is_weekly_bucket_depleted)
     }
 
     fn has_explicit_retry_time(
@@ -16388,5 +16567,197 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_select_depleted_reset_prefers_weekly_over_5h_and_never_poisons_weekly_on_5h_only() {
+        use crate::models::quota::{ModelQuota, QuotaBucket, QuotaData, QuotaGroup};
+
+        let reset_5h = "2026-12-02T03:00:00Z".to_string();
+        let reset_weekly = "2026-12-08T00:00:00Z".to_string();
+
+        // Case 1: Only 5h depleted (0.4%), weekly healthy (80%) -> must lock 5h and NOT flag weekly_depleted
+        let mut q_5h_only = QuotaData::new();
+        q_5h_only.models = vec![ModelQuota {
+            name: "gemini-4-neon-high".to_string(),
+            percentage: 0,
+            reset_time: reset_5h.clone(),
+            display_name: None,
+            supports_images: None,
+            supports_thinking: None,
+            thinking_budget: None,
+            recommended: None,
+            max_tokens: None,
+            max_output_tokens: None,
+            model: None,
+            supported_mime_types: None,
+        }];
+        q_5h_only.quota_groups = Some(vec![QuotaGroup {
+            display_name: "Gemini Models".to_string(),
+            description: None,
+            buckets: vec![
+                QuotaBucket {
+                    bucket_id: "gemini-5h".to_string(),
+                    window: "5h".to_string(),
+                    remaining_fraction: 0.004,
+                    reset_time: reset_5h.clone(),
+                    observed_at: None,
+                    cycle_tokens: None,
+                    display_name: None,
+                    description: None,
+                },
+                QuotaBucket {
+                    bucket_id: "gemini-weekly".to_string(),
+                    window: "weekly".to_string(),
+                    remaining_fraction: 0.80,
+                    reset_time: reset_weekly.clone(),
+                    observed_at: None,
+                    cycle_tokens: None,
+                    display_name: None,
+                    description: None,
+                },
+            ],
+        }]);
+        let (chosen_1, is_weekly_1) = TokenManager::select_depleted_reset_from_quota(
+            &q_5h_only,
+            "gemini-4-neon-high",
+            false,
+        );
+        assert_eq!(chosen_1.as_deref(), Some(reset_5h.as_str()));
+        assert!(!is_weekly_1, "5h-only depletion must not poison weekly_reset_time");
+
+        // Case 2: BOTH 5h (0.5%) and weekly (0.8%) depleted, while models[0].reset_time still holds 5h -> MUST pick weekly!
+        let mut q_both = q_5h_only.clone();
+        q_both.quota_groups.as_mut().unwrap()[0].buckets[0].remaining_fraction = 0.005;
+        q_both.quota_groups.as_mut().unwrap()[0].buckets[1].remaining_fraction = 0.008;
+        let (chosen_2, is_weekly_2) =
+            TokenManager::select_depleted_reset_from_quota(&q_both, "gemini-4-neon-high", false);
+        assert_eq!(
+            chosen_2.as_deref(),
+            Some(reset_weekly.as_str()),
+            "weekly depletion (0.8%) must override 5h reset even when 5h (0.5%) is numerically smaller"
+        );
+        assert!(is_weekly_2);
+    }
+
+    #[test]
+    fn test_extract_quota_group_min_pct_for_std_id_respects_weekly_and_isolates_groups() {
+        let now = chrono::Utc::now().timestamp();
+        let future_5h = chrono::DateTime::from_timestamp(now + 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+        let future_week = chrono::DateTime::from_timestamp(now + 5 * 86_400, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        let quota = serde_json::json!({
+            "models": [
+                { "name": "gemini-4-neon-high", "percentage": 80 },
+                { "name": "claude-sonnet-5-5-low", "percentage": 90 },
+                { "name": "gemini-3.1-flash-image", "percentage": 100 }
+            ],
+            "quota_groups": [
+                {
+                    "display_name": "Gemini Models",
+                    "buckets": [
+                        { "bucket_id": "gemini-5h", "window": "5h", "remaining_fraction": 0.80, "reset_time": future_5h },
+                        { "bucket_id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.05, "reset_time": future_week }
+                    ]
+                },
+                {
+                    "display_name": "Gemini 4 Argon",
+                    "buckets": [
+                        { "bucket_id": "gemini-argon-weekly", "window": "weekly", "remaining_fraction": 0.0, "reset_time": future_week }
+                    ]
+                },
+                {
+                    "display_name": "Claude and GPT models",
+                    "buckets": [
+                        { "bucket_id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.008, "reset_time": future_week }
+                    ]
+                }
+            ]
+        });
+
+        // General Gemini bottleneck is weekly 5% (Argon 0% must NOT contaminate neon!)
+        assert_eq!(
+            TokenManager::extract_quota_group_min_pct_for_std_id(&quota, "gemini-4-neon", now),
+            Some(5)
+        );
+        // Retired Gemini ID also maps to general Gemini pool so protection stays effective
+        assert_eq!(
+            TokenManager::extract_quota_group_min_pct_for_std_id(&quota, "gemini-3.8-flash", now),
+            Some(5)
+        );
+        // 3p weekly at 0.8% (<= 1.5%) maps to 0%
+        assert_eq!(
+            TokenManager::extract_quota_group_min_pct_for_std_id(&quota, "claude", now),
+            Some(0)
+        );
+        // Image models stay isolated from text quota groups
+        assert_eq!(
+            TokenManager::extract_quota_group_min_pct_for_std_id(
+                &quota,
+                "gemini-3.1-flash-image",
+                now
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_is_model_quota_depleted_expired_holds_bucket_at_0_4pct_until_reset() {
+        let now = chrono::Utc::now().timestamp();
+        let mut token = ProxyToken {
+            account_id: "acc-eps".to_string(),
+            priority: crate::models::account::default_priority(),
+            model_priorities: HashMap::new(),
+            access_token: "at".to_string(),
+            refresh_token: "rt".to_string(),
+            expires_in: 3600,
+            timestamp: now + 3600,
+            email: "eps@test.com".to_string(),
+            account_path: PathBuf::new(),
+            project_id: None,
+            subscription_tier: Some("PRO".to_string()),
+            remaining_quota: Some(0),
+            protected_models: HashSet::new(),
+            forbidden_models: HashSet::new(),
+            reset_time: None,
+            weekly_reset_time: None,
+            validation_blocked: false,
+            validation_blocked_until: 0,
+            validation_url: None,
+            model_quotas: HashMap::from([("gemini-4-neon".to_string(), 0)]),
+            model_limits: HashMap::new(),
+            available_models: HashSet::new(),
+            model_metadata: HashMap::new(),
+            model_reset_times: HashMap::new(),
+            model_weekly_reset_times: HashMap::new(),
+            model_quota_windows: HashMap::from([(
+                "gemini".to_string(),
+                vec![QuotaWindowStatus {
+                    is_weekly: true,
+                    remaining_fraction: Some(0.004),
+                    reset_time: Some(now + 7200),
+                }],
+            )]),
+            is_gcp_tos: false,
+            raw_tier: None,
+            model_access: None,
+        };
+
+        // 0.4% (<= 1.5%) with future reset MUST NOT self-heal
+        assert!(!TokenManager::is_model_quota_depleted_expired(
+            &token,
+            "gemini-4-neon"
+        ));
+
+        // Once reset_time passes, it self-heals
+        token.model_quota_windows.get_mut("gemini").unwrap()[0].reset_time = Some(now - 10);
+        assert!(TokenManager::is_model_quota_depleted_expired(
+            &token,
+            "gemini-4-neon"
+        ));
     }
 }

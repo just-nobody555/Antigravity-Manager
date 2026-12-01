@@ -1,8 +1,11 @@
 import { useState, useMemo } from 'react';
 import { TrendingUp, ArrowRightLeft, Zap, Laptop, Code2, Terminal, Blocks, Tag } from 'lucide-react';
-import { Account, ActiveClientsStatus, getAccountTier } from '../../types/account';
+import { Account, ActiveClientsStatus } from '../../types/account';
 import { isAccountAbnormal } from '../../utils/accountStatus';
-import { extractGroupQuotaPercentage, findQuotaModel } from '../../config/modelConfig';
+import {
+    isCategoryCompletelyForbidden,
+    scoreBestAccountCandidate,
+} from '../../utils/bestAccountRank';
 import { useTranslation } from 'react-i18next';
 import { ClientTarget } from '../../utils/dashboardGreeting';
 import { parseTags } from '../../utils/tagUtils';
@@ -17,43 +20,6 @@ interface BestAccountsProps {
 }
 
 type TargetIdeType = ClientTarget;
-
-/** 提取指定模型类别在当前 5h 窗口内的最关键可用配额百分比 */
-function get5HourQuota(
-    category: 'gemini' | 'claude',
-    account: Account
-): number {
-    if (category === 'claude') {
-        const hasClaude = account.quota?.models?.some(m => {
-            const n = (m?.name || '').toLowerCase();
-            return !n.includes('-disabled') && !n.endsWith('_disabled') && !(m as any)?.disabled && (n.startsWith('claude') || n.startsWith('gpt'));
-        });
-        if (!hasClaude) return 0;
-    }
-
-    const weeklyGroup = extractGroupQuotaPercentage(account.quota, category, 'weekly');
-    // 周额度耗尽熔断保护
-    if (weeklyGroup !== null && weeklyGroup <= 5) {
-        return 0;
-    }
-
-    const fiveHourGroup = extractGroupQuotaPercentage(account.quota, category, '5h');
-    if (fiveHourGroup !== null) {
-        return fiveHourGroup;
-    }
-
-    if (category === 'gemini') {
-        const pro5h = findQuotaModel(account.quota?.models, 'gemini-pro')?.percentage ?? null;
-        if (pro5h !== null) return pro5h;
-        const flash5h = findQuotaModel(account.quota?.models, 'gemini-flash')?.percentage ?? null;
-        if (flash5h !== null) return flash5h;
-    } else {
-        const claude5h = findQuotaModel(account.quota?.models, 'claude')?.percentage ?? null;
-        if (claude5h !== null) return claude5h;
-    }
-
-    return 0;
-}
 
 function BestAccounts({
     accounts,
@@ -115,31 +81,19 @@ function BestAccounts({
         }
     }, [targetIde, activeClients, currentAccountId]);
 
-    // 1. 获取按“付费账号优先 + 5h 内最多”排序的候选账号（严格过滤异常/封禁/403/验证阻断，且目标模型家族未被冻结）
+    // 1. 获取按“Ultra > Enterprise > Pro > Free + 真木桶有效配额 min(5h, weekly) + 周余量破局”排序的候选账号
     const geminiSorted = useMemo(() => {
         return accounts
             .filter(a => (
                 a.id !== currentTargetAccountId
                 && !a.disabled
                 && !isAccountAbnormal(a)
-                && !(a.forbidden_models && a.forbidden_models.some(m => m.toLowerCase().includes('gemini')))
+                && !isCategoryCompletelyForbidden(a, 'gemini')
             ))
-            .map(a => {
-                const tier = getAccountTier(a);
-                const isPaid = tier === 'ultra' || tier === 'pro' || tier === 'plus';
-                const quotaVal = get5HourQuota('gemini', a);
-
-                // 付费账号享有显著阶梯优先级 (+1000)，同梯队内按 5h 内可用配额从多到少排序
-                const rankScore = (isPaid ? 1000 : 0) + quotaVal;
-
-                return {
-                    ...a,
-                    tier,
-                    isPaid,
-                    quotaVal,
-                    rankScore,
-                };
-            })
+            .map(a => ({
+                ...a,
+                ...scoreBestAccountCandidate(a, 'gemini'),
+            }))
             .filter(a => a.quotaVal > 0)
             .sort((a, b) => b.rankScore - a.rankScore);
     }, [accounts, currentTargetAccountId]);
@@ -150,24 +104,12 @@ function BestAccounts({
                 a.id !== currentTargetAccountId
                 && !a.disabled
                 && !isAccountAbnormal(a)
-                && !(a.forbidden_models && a.forbidden_models.some(m => m.toLowerCase().includes('claude')))
+                && !isCategoryCompletelyForbidden(a, 'claude')
             ))
-            .map(a => {
-                const tier = getAccountTier(a);
-                const isPaid = tier === 'ultra' || tier === 'pro' || tier === 'plus';
-                const quotaVal = get5HourQuota('claude', a);
-
-                // 付费账号享有显著阶梯优先级 (+1000)，同梯队内按 5h 内可用配额从多到少排序
-                const rankScore = (isPaid ? 1000 : 0) + quotaVal;
-
-                return {
-                    ...a,
-                    tier,
-                    isPaid,
-                    quotaVal,
-                    rankScore,
-                };
-            })
+            .map(a => ({
+                ...a,
+                ...scoreBestAccountCandidate(a, 'claude'),
+            }))
             .filter(a => a.quotaVal > 0)
             .sort((a, b) => b.rankScore - a.rankScore);
     }, [accounts, currentTargetAccountId]);
