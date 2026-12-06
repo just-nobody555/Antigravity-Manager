@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, startTransition } from 'react';
-import { Save, Github, User, MessageCircle, ExternalLink, RefreshCw, Heart, Coffee, LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings as SettingsIcon, Lock, CheckCircle2, Globe, Send, KeyRound, Copy, Check, ShieldAlert, Terminal, BellOff } from 'lucide-react';
+import { Save, Github, User, MessageCircle, ExternalLink, RefreshCw, Heart, Coffee, LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings as SettingsIcon, Lock, CheckCircle2, Globe, Send, KeyRound, Copy, Check, ShieldAlert, ShieldCheck, Terminal, BellOff } from 'lucide-react';
 import { request as invoke } from '../utils/request';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useConfigStore } from '../stores/useConfigStore';
@@ -16,8 +16,7 @@ import { useDebugConsole } from '../stores/useDebugConsole';
 
 import { useTranslation } from 'react-i18next';
 import { isTauri } from '../utils/env';
-import { relaunch } from '@tauri-apps/plugin-process';
-import { emit } from '@tauri-apps/api/event';
+import { MOD_BUILD_BADGE, resolveUpstreamReleaseUrl } from '../utils/updatePolicy';
 
 import DebugConsole from '../components/debug/DebugConsole';
 import ProxyPoolSettings from '../components/settings/ProxyPoolSettings';
@@ -139,13 +138,8 @@ function Settings() {
         channel?: 'stable' | 'beta';
     } | null>(null);
 
-    // Homebrew Cask state
-    const [isBrewInstalled, setIsBrewInstalled] = useState(false);
-    const [isBrewUpgrading, setIsBrewUpgrading] = useState(false);
-    const [isBrewConfirmOpen, setIsBrewConfirmOpen] = useState(false);
-    const [isBrewSuccessOpen, setIsBrewSuccessOpen] = useState(false);
+    // Upstream notify-only update dialog state
     const [isUpdateConfirmOpen, setIsUpdateConfirmOpen] = useState(false);
-    const [preferNativeUpdate, setPreferNativeUpdate] = useState(false);
 
     // UI Zoom state
     const [uiZoom, setUiZoom] = useState<number>(() => getStoredZoom());
@@ -232,13 +226,6 @@ function Settings() {
             import('@tauri-apps/api/app').then(({ getVersion }) => {
                 getVersion().then(v => setAppVersion(v)).catch(() => {});
             });
-        }
-
-        // 检测是否通过 Homebrew Cask 安装 (仅 Tauri 环境)
-        if (isTauri()) {
-            invoke<boolean>('check_homebrew_installation')
-                .then(installed => setIsBrewInstalled(installed))
-                .catch(err => console.error('Failed to check Homebrew installation:', err));
         }
 
     }, [loadConfig]);
@@ -551,41 +538,18 @@ function Settings() {
 
     const handleConfirmUpdate = async () => {
         setIsUpdateConfirmOpen(false);
-        // If installed via Homebrew, user didn't choose native update, and updating to a stable release, use Homebrew upgrade.
-        // For Beta updates or when user switches to native update, use native auto-updater because Homebrew Cask only tracks stable.
-        const shouldUseBrew = isBrewInstalled && !preferNativeUpdate && updateInfo?.channel !== 'beta';
-        if (shouldUseBrew) {
-            handleBrewUpgrade();
-            return;
-        }
+        // 魔改版防覆盖：仅打开官方 GitHub Release 页面供查看更新日志，绝不触发自动覆盖安装
+        const targetUrl = resolveUpstreamReleaseUrl(updateInfo?.downloadUrl);
         if (isTauri()) {
             try {
-                await emit('app://trigger-update');
+                const { openUrl } = await import('@tauri-apps/plugin-opener');
+                await openUrl(targetUrl);
+                return;
             } catch (err) {
-                console.error('Failed to trigger update event:', err);
-                if (updateInfo?.downloadUrl) {
-                    window.open(updateInfo.downloadUrl, '_blank', 'noopener,noreferrer');
-                }
+                console.warn('Failed to open upstream release url via opener:', err);
             }
-        } else if (updateInfo?.downloadUrl) {
-            window.open(updateInfo.downloadUrl, '_blank', 'noopener,noreferrer');
         }
-    };
-
-    const handleBrewUpgrade = async () => {
-        setIsBrewConfirmOpen(false);
-        setIsBrewUpgrading(true);
-        try {
-            await invoke<string>('brew_upgrade_cask');
-            setUpdateInfo(null);
-            setIsBrewSuccessOpen(true);
-        } catch (error) {
-            const errKey = String(error);
-            const errMsg = t(`settings.about.brew_error_${errKey}`, t('settings.about.brew_upgrade_failed'));
-            showToast(errMsg, 'error');
-        } finally {
-            setIsBrewUpgrading(false);
-        }
+        window.open(targetUrl, '_blank', 'noopener,noreferrer');
     };
 
     // Handle opening cache clear dialog
@@ -851,34 +815,53 @@ function Settings() {
 
                             {/* 自动检查更新 */}
                             <>
-                                <div className="flex items-center justify-between p-4 bg-gray-50 dark:bg-base-200 rounded-lg border border-gray-100 dark:border-base-300">
+                                <div className="flex items-center justify-between gap-4 p-4 bg-gray-50 dark:bg-base-200 rounded-lg border border-gray-100 dark:border-base-300">
                                     <div>
-                                        <div className="font-medium text-gray-900 dark:text-base-content">{t('settings.general.auto_check_update')}</div>
-                                        <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">{t('settings.general.auto_check_update_desc')}</p>
+                                        <div className="flex items-center gap-2 flex-wrap">
+                                            <div className="font-medium text-gray-900 dark:text-base-content">{t('settings.general.auto_check_update')}</div>
+                                            <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold rounded-md bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-700/60">
+                                                <ShieldCheck className="w-3 h-3" />
+                                                {MOD_BUILD_BADGE}
+                                            </span>
+                                        </div>
+                                        <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">
+                                            {t('settings.general.auto_check_update_desc')}（魔改版仅检测官方更新并弹窗提醒，绝不自动覆盖安装）
+                                        </p>
                                     </div>
-                                    <label className="relative inline-flex items-center cursor-pointer">
-                                        <input
-                                            type="checkbox"
-                                            className="sr-only peer"
-                                            checked={formData.auto_check_update ?? true}
-                                            onChange={async (e) => {
-                                                const enabled = e.target.checked;
-                                                try {
-                                                    await invoke('save_update_settings', {
-                                                        settings: {
-                                                            auto_check: enabled,
-                                                            check_interval_hours: formData.update_check_interval ?? 24
-                                                        }
-                                                    });
-                                                    setFormData({ ...formData, auto_check_update: enabled });
-                                                    showToast(enabled ? t('settings.general.auto_check_update_enabled') : t('settings.general.auto_check_update_disabled'), 'success');
-                                                } catch (error) {
-                                                    showToast(`${t('common.error')}: ${error}`, 'error');
-                                                }
-                                            }}
-                                        />
-                                        <div className="w-11 h-6 bg-gray-200 dark:bg-base-300 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-base-100 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
-                                    </label>
+                                    <div className="flex items-center gap-3 shrink-0">
+                                        <button
+                                            type="button"
+                                            onClick={() => handleCheckUpdate()}
+                                            disabled={isCheckingUpdate}
+                                            className="px-3 py-1.5 text-xs font-medium rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 hover:bg-blue-100 dark:bg-blue-900/25 dark:hover:bg-blue-900/40 text-blue-700 dark:text-blue-300 transition-colors flex items-center gap-1.5 disabled:opacity-50"
+                                        >
+                                            <RefreshCw className={`w-3.5 h-3.5 ${isCheckingUpdate ? 'animate-spin' : ''}`} />
+                                            {isCheckingUpdate ? t('settings.about.checking_update') : '检测官方更新'}
+                                        </button>
+                                        <label className="relative inline-flex items-center cursor-pointer">
+                                            <input
+                                                type="checkbox"
+                                                className="sr-only peer"
+                                                checked={formData.auto_check_update ?? true}
+                                                onChange={async (e) => {
+                                                    const enabled = e.target.checked;
+                                                    try {
+                                                        await invoke('save_update_settings', {
+                                                            settings: {
+                                                                auto_check: enabled,
+                                                                check_interval_hours: formData.update_check_interval ?? 24
+                                                            }
+                                                        });
+                                                        setFormData({ ...formData, auto_check_update: enabled });
+                                                        showToast(enabled ? t('settings.general.auto_check_update_enabled') : t('settings.general.auto_check_update_disabled'), 'success');
+                                                    } catch (error) {
+                                                        showToast(`${t('common.error')}: ${error}`, 'error');
+                                                    }
+                                                }}
+                                            />
+                                            <div className="w-11 h-6 bg-gray-200 dark:bg-base-300 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-base-100 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
+                                        </label>
+                                    </div>
                                 </div>
 
                                 {/* 检查间隔 */}
@@ -2186,8 +2169,12 @@ function Settings() {
 
                                     <div>
                                         <h3 className="text-3xl font-black text-gray-900 dark:text-base-content tracking-tight mb-2">{t('common.app_name', 'Antigravity Tools')}</h3>
-                                        <div className="flex items-center justify-center gap-2 text-sm">
-                                            v{appVersion}
+                                        <div className="flex items-center justify-center gap-2 text-sm flex-wrap">
+                                            <span>v{appVersion}</span>
+                                            <span className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-semibold rounded-full bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-700/60">
+                                                <ShieldCheck className="w-3.5 h-3.5" />
+                                                {MOD_BUILD_BADGE}
+                                            </span>
                                             <span className="text-gray-400 dark:text-gray-600">•</span>
                                             <span className="text-gray-500 dark:text-gray-400">{t('settings.branding.subtitle')}</span>
                                         </div>
@@ -2369,60 +2356,19 @@ function Settings() {
                                                         )}
                                                     </div>
                                                     <div className="flex items-center gap-2 flex-wrap justify-center">
-                                                        {isBrewInstalled && !preferNativeUpdate && updateInfo.channel !== 'beta' ? (
-                                                            <button
-                                                                onClick={() => setIsBrewConfirmOpen(true)}
-                                                                disabled={isBrewUpgrading}
-                                                                className="px-4 py-1.5 bg-green-500 hover:bg-green-600 disabled:bg-gray-300 dark:disabled:bg-gray-700 text-white text-sm rounded-lg transition-colors flex items-center gap-1.5 disabled:cursor-not-allowed"
-                                                            >
-                                                                {isBrewUpgrading ? (
-                                                                    <>
-                                                                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                                                                        {t('settings.about.brew_upgrading')}
-                                                                    </>
-                                                                ) : (
-                                                                    t('settings.about.brew_upgrade')
-                                                                )}
-                                                            </button>
-                                                        ) : (
-                                                            isTauri() && (
-                                                                <button
-                                                                    onClick={handleConfirmUpdate}
-                                                                    className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-sm rounded-lg transition-all shadow-sm active:scale-95 flex items-center gap-1.5"
-                                                                >
-                                                                    <RefreshCw className="w-3.5 h-3.5" />
-                                                                    {t('settings.about.upgrade_now_btn', { defaultValue: '立即自动更新' })}
-                                                                </button>
-                                                            )
-                                                        )}
-                                                        <a
-                                                            href={updateInfo.downloadUrl}
-                                                            target="_blank"
-                                                            rel="noreferrer"
-                                                            className="px-4 py-1.5 bg-gray-100 hover:bg-gray-200 dark:bg-base-200 dark:hover:bg-base-300 text-gray-700 dark:text-gray-200 text-sm rounded-lg transition-colors flex items-center gap-1.5 border border-gray-200 dark:border-base-300"
+                                                        <button
+                                                            type="button"
+                                                            onClick={handleConfirmUpdate}
+                                                            className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-sm rounded-lg transition-all shadow-sm active:scale-95 flex items-center gap-1.5"
                                                         >
-                                                            {t('settings.about.download_update')}
                                                             <ExternalLink className="w-3.5 h-3.5" />
-                                                        </a>
+                                                            查看官方更新 (GitHub)
+                                                        </button>
                                                     </div>
-                                                    {isBrewInstalled && updateInfo.channel !== 'beta' && (
-                                                        <div className="flex items-center justify-center">
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => setPreferNativeUpdate(!preferNativeUpdate)}
-                                                                className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
-                                                            >
-                                                                {preferNativeUpdate ? t('settings.about.brew_switch_to_brew') : t('settings.about.brew_switch_to_native')}
-                                                            </button>
-                                                        </div>
-                                                    )}
-                                                    {isBrewInstalled && updateInfo.channel === 'beta' && (
-                                                        <p className="text-[11px] text-amber-600/90 dark:text-amber-400/90 max-w-md text-center">
-                                                            {t('settings.about.brew_beta_notice', {
-                                                                defaultValue: 'Homebrew 仅支持稳定版更新，检测到测试版更新，已为您切换为原生自动更新。'
-                                                            })}
-                                                        </p>
-                                                    )}
+                                                    <p className="text-[11px] text-amber-700 dark:text-amber-400 max-w-md text-center flex items-center justify-center gap-1">
+                                                        <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                                                        <span>魔改版已禁止官方覆盖安装；请查看官方更新后拉取源码重新合入魔改编译。</span>
+                                                    </p>
                                                 </div>
                                             ) : (
                                                 <div className="text-sm text-green-600 dark:text-green-400 font-medium">
@@ -2501,87 +2447,19 @@ function Settings() {
                     </div>
                 </ModalDialog>
 
-                {/* Homebrew Upgrade Confirm Modal */}
-                <ModalDialog
-                    isOpen={isBrewConfirmOpen}
-                    title={t('settings.about.brew_confirm_title')}
-                    type="confirm"
-                    confirmText={t('settings.about.brew_confirm_btn')}
-                    cancelText={t('common.cancel')}
-                    onConfirm={handleBrewUpgrade}
-                    onCancel={() => setIsBrewConfirmOpen(false)}
-                >
-                    <div className="space-y-3">
-                        <p className="text-sm text-gray-600 dark:text-gray-400">
-                            {t('settings.about.brew_confirm_desc')}
-                        </p>
-                        <div className="bg-gray-50 dark:bg-base-200 rounded-lg p-3">
-                            <div className="flex items-center justify-between gap-2">
-                                <code className="text-xs text-gray-700 dark:text-gray-300 break-all">brew upgrade --cask antigravity-tools</code>
-                                <button
-                                    className="shrink-0 px-2 py-1 text-xs text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 border border-gray-200 dark:border-base-300 rounded hover:bg-gray-100 dark:hover:bg-base-300 transition-colors"
-                                    onClick={() => {
-                                        navigator.clipboard.writeText('brew upgrade --cask antigravity-tools');
-                                        showToast(t('common.copied', 'Copied'), 'success');
-                                    }}
-                                >
-                                    {t('common.copy', 'Copy')}
-                                </button>
-                            </div>
-                        </div>
-                        <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700/30 rounded-lg p-3">
-                            <p className="text-xs text-amber-700 dark:text-amber-400 mb-2">{t('settings.about.brew_quarantine_hint')}</p>
-                            <div className="flex items-center justify-between gap-2">
-                                <code className="text-xs text-amber-800 dark:text-amber-300 break-all">sudo xattr -rd com.apple.quarantine "/Applications/Antigravity Tools.app"</code>
-                                <button
-                                    className="shrink-0 px-2 py-1 text-xs text-amber-600 hover:text-amber-800 dark:text-amber-400 dark:hover:text-amber-200 border border-amber-200 dark:border-amber-700 rounded hover:bg-amber-100 dark:hover:bg-amber-900/30 transition-colors"
-                                    onClick={() => {
-                                        navigator.clipboard.writeText('sudo xattr -rd com.apple.quarantine "/Applications/Antigravity Tools.app"');
-                                        showToast(t('common.copied', 'Copied'), 'success');
-                                    }}
-                                >
-                                    {t('common.copy', 'Copy')}
-                                </button>
-                            </div>
-                        </div>
-                    </div>
-                </ModalDialog>
-
-                {/* Homebrew Upgrade Success Modal */}
-                <ModalDialog
-                    isOpen={isBrewSuccessOpen}
-                    title={t('settings.about.brew_success_title')}
-                    type="success"
-                    confirmText={t('settings.about.brew_restart_btn')}
-                    onConfirm={async () => {
-                        try {
-                            await relaunch();
-                        } catch {
-                            setIsBrewSuccessOpen(false);
-                            showToast(t('settings.about.brew_restart_failed'), 'error');
-                        }
-                    }}
-                >
-                    <p className="text-sm text-gray-600 dark:text-gray-400">
-                        {t('settings.about.brew_upgrade_success')}
-                    </p>
-                </ModalDialog>
-
-                {/* 新版本自动更新确认弹窗 */}
+                {/* 官方上游新版本提醒弹窗（魔改版防覆盖，仅打开 Release 页面） */}
                 <ModalDialog
                     isOpen={isUpdateConfirmOpen}
-                    title={t('settings.about.update_dialog_title', { defaultValue: '发现新版本可用' })}
+                    title={`发现官方上游新版本（${MOD_BUILD_BADGE}）`}
                     type="confirm"
-                    confirmText={t('settings.about.upgrade_now_btn', { defaultValue: '立即下载并自动更新' })}
+                    confirmText="查看官方更新 (GitHub)"
                     cancelText={t('common.cancel', { defaultValue: '稍后再说' })}
                     onConfirm={handleConfirmUpdate}
                     onCancel={() => setIsUpdateConfirmOpen(false)}
                 >
                     <div className="space-y-3 py-1 text-sm text-gray-700 dark:text-gray-300">
                         <p className="text-xs text-gray-600 dark:text-gray-400 leading-relaxed">
-                            {t('settings.about.update_confirm_desc', {
-                                defaultValue: '检测到最新版本，点击“立即下载并自动更新”将直接启动自动下载并在准备就绪后覆盖安装生效。',
-                            })}
+                            当前为本地魔改定制版，已禁用官方自动下载与覆盖安装，以免丢失本地魔改补丁。您可以先打开官方 GitHub Release 页面查看更新内容，确认后再拉取上游源码重新合入魔改并编译。
                         </p>
                         <div className="bg-gray-50 dark:bg-base-200 p-3 rounded-lg border border-gray-200 dark:border-base-300 space-y-1.5 font-mono text-xs">
                             <div className="flex items-center justify-between">

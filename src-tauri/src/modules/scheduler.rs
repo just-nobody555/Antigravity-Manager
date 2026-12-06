@@ -225,22 +225,50 @@ fn pick_model_for_group(
             .unwrap_or_default()
     } else {
         for m in monitored_models {
-            if m.to_lowercase().contains("gemini") {
+            let l = m.to_lowercase();
+            // 跳过不扣 Gemini 主池周配额的 *-flash-lite，避免无法冻结 7 天计时器
+            if l.contains("gemini") && !l.contains("lite") {
                 if let Some(actual) = find_in_pool(m) {
                     return actual;
                 }
             }
         }
-        // Gemini 兜底：取号池最新 flash-low / 无后缀衍生 flash；若无则回退号池首个激活 Gemini 模型
-        let pool_set: std::collections::HashSet<String> =
-            active_pool.iter().map(|m| (*m).to_string()).collect();
-        crate::proxy::common::model_gate::pick_background_model(&pool_set).unwrap_or_else(|| {
-            active_pool
-                .iter()
-                .find(|m| m.to_lowercase().starts_with("gemini-"))
-                .map(|m| (*m).to_string())
-                .unwrap_or_default()
-        })
+        // Gemini 兜底：排除 lite 后依次选 flash-low / flash / hydrogen-low / neon-low，
+        // 其次回退非 lite/非图像/非 carbon 的 flash（如 gemini-3.8-flash-tiered）或其他真实 Gemini 模型
+        let warmup_pool_set: std::collections::HashSet<String> = active_pool
+            .iter()
+            .filter(|m| !m.to_lowercase().contains("lite"))
+            .map(|m| (*m).to_string())
+            .collect();
+        crate::proxy::common::model_gate::pick_background_model(&warmup_pool_set).unwrap_or_else(
+            || {
+                let is_non_lite_gemini = |m: &&str| {
+                    let l = m.to_lowercase();
+                    l.starts_with("gemini-") && !l.contains("lite")
+                };
+                let is_affordable_gemini = |m: &&str| {
+                    let l = m.to_lowercase();
+                    l.starts_with("gemini-")
+                        && !l.contains("lite")
+                        && !l.contains("image")
+                        && !l.contains("imagen")
+                        && !l.contains("carbon")
+                };
+
+                active_pool
+                    .iter()
+                    .find(|m| is_affordable_gemini(m) && m.to_lowercase().contains("flash"))
+                    .or_else(|| active_pool.iter().find(|m| is_affordable_gemini(m)))
+                    .or_else(|| active_pool.iter().find(|m| is_non_lite_gemini(m)))
+                    .or_else(|| {
+                        active_pool
+                            .iter()
+                            .find(|m| m.to_lowercase().starts_with("gemini-"))
+                    })
+                    .map(|m| (*m).to_string())
+                    .unwrap_or_default()
+            },
+        )
     }
 }
 
@@ -589,6 +617,40 @@ mod tests {
             &pool,
         );
         assert_eq!(fallback_gemini, "gemini-4-neon-high");
+    }
+
+    #[test]
+    fn test_pick_model_for_group_skips_flash_lite_for_weekly_warmup() {
+        // Even if flash-lite is in monitored_models and pool, weekly warmup must pick a real
+        // quota-deducting Gemini model so the 7-day rolling timer freezes reliably.
+        let pool_g4 = vec![
+            "gemini-3.5-flash-lite".to_string(),
+            "gemini-4-hydrogen-low".to_string(),
+            "gemini-4-neon-low".to_string(),
+        ];
+        let picked_g4 = pick_model_for_group(
+            "Gemini Models",
+            "gemini-weekly",
+            &["gemini-3.5-flash-lite".to_string()],
+            &pool_g4,
+        );
+        assert_eq!(picked_g4, "gemini-4-hydrogen-low");
+
+        // When only flash-lite + flash-tiered + carbon-high exist, prefer flash-tiered over flash-lite & carbon
+        let pool_tiered = vec![
+            "gemini-3.5-flash-lite".to_string(),
+            "gemini-4-carbon-high".to_string(),
+            "gemini-3.8-flash-tiered".to_string(),
+        ];
+        let picked_tiered =
+            pick_model_for_group("Gemini Models", "gemini-weekly", &[], &pool_tiered);
+        assert_eq!(picked_tiered, "gemini-3.8-flash-tiered");
+
+        // If an account literally only has flash-lite, still degrade gracefully instead of empty
+        let pool_only_lite = vec!["gemini-3.5-flash-lite".to_string()];
+        let picked_only_lite =
+            pick_model_for_group("Gemini Models", "gemini-weekly", &[], &pool_only_lite);
+        assert_eq!(picked_only_lite, "gemini-3.5-flash-lite");
     }
 
     #[test]

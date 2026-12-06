@@ -1483,6 +1483,11 @@ pub(crate) fn is_account_eligible_for_warmup(
 fn warmup_candidate_rank(name_lower: &str) -> u8 {
     let is_image = name_lower.contains("image") || name_lower.contains("imagen");
     if is_image {
+        return 12;
+    }
+    // 实测 `gemini-3.5-flash-lite` 等 lite 模型不计入 Gemini 主池周配额，
+    // 无法冻结滚动的 7 天计时器；仅当账号完全没有其他非图像模型时才作为最后兜底。
+    if name_lower.contains("lite") {
         return 11;
     }
     if name_lower.contains("thinking") {
@@ -1491,10 +1496,9 @@ fn warmup_candidate_rank(name_lower: &str) -> u8 {
 
     let is_expensive = name_lower.contains("carbon") || name_lower.contains("opus");
     let is_low = name_lower.ends_with("-low") || name_lower.contains("-low-");
-    let is_lite = name_lower.contains("lite");
     let is_high_tier = name_lower.contains("xhigh") || name_lower.ends_with("-high");
 
-    if name_lower.contains("flash") && (is_low || is_lite) && !is_high_tier {
+    if name_lower.contains("flash") && is_low && !is_high_tier {
         0
     } else if name_lower.contains("flash") && !is_high_tier {
         1
@@ -2690,5 +2694,65 @@ mod tests {
         assert_eq!(selected_both.len(), 2, "selected: {:?}", selected_both);
         assert_eq!(selected_both[0].1, "gemini-4-hydrogen-low");
         assert_eq!(selected_both[1].1, "claude-sonnet-5-5-low");
+    }
+
+    #[test]
+    fn test_select_models_for_manual_warmup_excludes_flash_lite_over_quota_deducting_models() {
+        let now = chrono::Utc::now().timestamp();
+        let rolling_7d = chrono::DateTime::from_timestamp(now + 7 * 86_400, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        let make_gemini_quota = |models: Vec<&str>| {
+            let mut quota = QuotaData::new();
+            quota.subscription_tier = Some("PRO".into());
+            quota.quota_groups = Some(vec![crate::models::quota::QuotaGroup {
+                display_name: "Gemini Models".to_string(),
+                description: None,
+                buckets: vec![crate::models::quota::QuotaBucket {
+                    bucket_id: "gemini-weekly".to_string(),
+                    window: "weekly".to_string(),
+                    remaining_fraction: 1.0,
+                    reset_time: rolling_7d.clone(),
+                    observed_at: None,
+                    cycle_tokens: None,
+                    display_name: None,
+                    description: None,
+                }],
+            }]);
+            quota.models = models
+                .into_iter()
+                .map(|m| make_test_model_quota(m, 100))
+                .collect();
+            quota
+        };
+
+        // Case 1: flash-lite listed first must lose to real quota-deducting gemini-3.8-flash-tiered
+        let q1 = make_gemini_quota(vec![
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash-tiered",
+            "gemini-4-hydrogen-low",
+            "gemini-4-neon-low",
+            "gemini-4-carbon-high",
+        ]);
+        let s1 = select_models_for_manual_warmup(&q1);
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s1[0].1, "gemini-3.8-flash-tiered");
+
+        // Case 2: without non-lite flash, flash-lite must lose to gemini-4-hydrogen-low
+        let q2 = make_gemini_quota(vec![
+            "gemini-3.5-flash-lite",
+            "gemini-4-hydrogen-low",
+            "gemini-4-neon-low",
+        ]);
+        let s2 = select_models_for_manual_warmup(&q2);
+        assert_eq!(s2.len(), 1);
+        assert_eq!(s2[0].1, "gemini-4-hydrogen-low");
+
+        // Case 3: without flash/hydrogen, flash-lite must lose to gemini-4-neon-low
+        let q3 = make_gemini_quota(vec!["gemini-3.5-flash-lite", "gemini-4-neon-low"]);
+        let s3 = select_models_for_manual_warmup(&q3);
+        assert_eq!(s3.len(), 1);
+        assert_eq!(s3[0].1, "gemini-4-neon-low");
     }
 }

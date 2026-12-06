@@ -14,6 +14,11 @@ const JSDELIVR_URL: &str =
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_CHECK_INTERVAL_HOURS: u64 = 24;
 
+/// 魔改防覆盖开关：仅保留上游版本检测与提醒，永久禁止在应用内下载并覆盖安装官方安装包。
+pub fn is_native_auto_update_allowed() -> bool {
+    false
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
@@ -874,5 +879,10 @@ mod tests {
     fn test_can_use_brew_upgrade_rejects_beta() {
         assert!(can_use_brew_upgrade(UpdateChannel::Stable));
         assert!(!can_use_brew_upgrade(UpdateChannel::Beta));
+    }
+
+    #[test]
+    fn test_mod_build_disables_native_auto_update_overwrite() {
+        assert!(!is_native_auto_update_allowed());
     }
 }

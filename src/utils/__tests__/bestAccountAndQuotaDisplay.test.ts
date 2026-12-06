@@ -151,6 +151,14 @@ test('BestAccounts ranking orders ULTRA > PRO > FREE and uses bottleneck min(5h,
         computeBestAccountRankScore('ultra', 50, 50) > computeBestAccountRankScore('pro', 100, 100),
         'Tier priority must dominate quota score',
     );
+    assertTrue(
+        computeBestAccountRankScore('pro', 50, 50) > computeBestAccountRankScore('plus', 100, 100),
+        'PRO must outrank PLUS',
+    );
+    assertTrue(
+        computeBestAccountRankScore('plus', 50, 50) > computeBestAccountRankScore('free', 100, 100),
+        'PLUS must outrank FREE',
+    );
 });
 
 test('isRollingWeeklyUnactivated distinguishes rolling 7d cold-start from frozen active countdown', () => {

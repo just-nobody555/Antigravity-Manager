@@ -1456,92 +1456,22 @@ pub async fn check_for_updates(
     }
 }
 
-/// 基于动态通道和端点进行原生更新检查，支持预发布版 (Beta) 与正式版自动更新分离
+/// 魔改版防覆盖保护：保留 `check_for_updates` 进行官方上游版本检测与提醒，
+/// 彻底拦截原生自动下载/覆盖安装，避免官方包静默覆写本地魔改补丁。
 #[tauri::command]
 pub async fn check_native_update<R: tauri::Runtime>(
-    webview: tauri::Webview<R>,
+    _webview: tauri::Webview<R>,
     endpoint: Option<String>,
-    proxy: Option<String>,
+    _proxy: Option<String>,
 ) -> Result<Option<NativeUpdateMetadata>, String> {
-    use tauri_plugin_updater::UpdaterExt;
-    use url::Url;
-
-    let target_endpoint = if let Some(ep) = endpoint.filter(|s| !s.trim().is_empty()) {
-        ep
-    } else {
-        let settings = crate::modules::update_checker::load_update_settings().unwrap_or_default();
-        match settings.update_channel {
-            crate::modules::update_checker::UpdateChannel::Beta => {
-                crate::modules::update_checker::PREVIEW_UPDATER_JSON_URL.to_string()
-            }
-            crate::modules::update_checker::UpdateChannel::Stable => {
-                crate::modules::update_checker::STABLE_UPDATER_JSON_URL.to_string()
-            }
-        }
-    };
-
-    crate::modules::logger::log_info(&format!("原生更新器准备检查目标地址: {}", target_endpoint));
-
-    let mut builder = webview.updater_builder();
-
-    let url = Url::parse(&target_endpoint)
-        .map_err(|e| format!("无效的更新地址 '{}': {}", target_endpoint, e))?;
-    builder = builder.endpoints(vec![url]).map_err(|e| e.to_string())?;
-
-    let proxy_url = proxy.or_else(crate::modules::update_checker::get_upstream_proxy_url);
-    if let Some(proxy_str) = proxy_url {
-        if let Ok(proxy_parsed) = Url::parse(&proxy_str) {
-            crate::modules::logger::log_info(&format!("原生更新器应用代理配置: {}", proxy_str));
-            builder = builder.proxy(proxy_parsed);
-        }
-    }
-
-    builder = builder.version_comparator(|current, release| {
-        crate::modules::update_checker::compare_versions(
-            &release.version.to_string(),
-            &current.to_string(),
-        )
-    });
-
-    let updater = builder.build().map_err(|e| {
-        let msg = format!("构建原生更新器失败: {}", e);
-        crate::modules::logger::log_error(&msg);
-        msg
-    })?;
-
-    let update = updater.check().await.map_err(|e| {
-        let msg = format!("原生更新器检查失败: {}", e);
-        crate::modules::logger::log_error(&msg);
-        msg
-    })?;
-
-    if let Some(update) = update {
+    if !crate::modules::update_checker::is_native_auto_update_allowed() {
         crate::modules::logger::log_info(&format!(
-            "原生更新器发现可用更新: {} (当前版本: {})",
-            update.version, update.current_version
+            "[ModGuard] 已阻止原生自动更新下载/覆盖安装 (endpoint={:?})；仅保留官方更新检测提醒。",
+            endpoint
         ));
-        let current_version = update.current_version.clone();
-        let version = update.version.clone();
-        let body = update.body.clone();
-        let raw_json = update.raw_json.clone();
-        let formatted_date = update.date.and_then(|date| {
-            date.format(&time::format_description::well_known::Rfc3339)
-                .ok()
-        });
-        let rid = webview.resources_table().add(update);
-        let metadata = NativeUpdateMetadata {
-            rid,
-            current_version,
-            version,
-            date: formatted_date,
-            body,
-            raw_json,
-        };
-        Ok(Some(metadata))
-    } else {
-        crate::modules::logger::log_info("原生更新器未检测到更新");
-        Ok(None)
+        return Ok(None);
     }
+    Ok(None)
 }
 
 #[tauri::command]
